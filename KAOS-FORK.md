@@ -214,6 +214,8 @@ To release, open a pull request that bumps `kaos/VERSION`.
   buffered every upload in memory (1 GiB object: 2.8 GB RSS); `pkg/api/serve.go` gives the
   validator a body-less copy of such requests, so uploads stream as before (1 GiB: ~120 MB).
   `go.sum` is exempt from the modification-notice check (generated; `go.mod` carries the notice).
+  kaos.42: go-chi/chi v5.3.0, klauspost/compress v1.20.2, golang.org/x/net v0.64.0, and the image
+  build upgrades the Alpine packages (`apk upgrade`).
 - **Per-app rights** (PRD novelcore/kaos#1283 F-08, D-04). Declared app users no longer join
   Developers. Each `kaos-app-<app>` has its own policy `KAOSApp-<app>`: read (`fs:Read*`,
   `fs:List*`) on every `dataset-*`; read, write, commit, branch and tag on its own

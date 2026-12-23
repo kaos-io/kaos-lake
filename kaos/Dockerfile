@@ -35,7 +35,7 @@ LABEL org.opencontainers.image.title="kaos-lake" \
       org.opencontainers.image.source="https://github.com/kaos-io/lakeFS" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.version="${VERSION}"
-RUN apk add -U --no-cache ca-certificates \
+RUN apk upgrade --no-cache && apk add -U --no-cache ca-certificates \
  && addgroup -S lakefs && adduser -S lakefs -G lakefs
 WORKDIR /app
 ENV PATH=/app:$PATH
