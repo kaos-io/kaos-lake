@@ -43,7 +43,7 @@ const (
 type Version struct {
 	Tag    string `json:"tag"`
 	Commit string `json:"commit"`
-	// Bytes and Files are the version's size; both nil when the commit does not record it.
+	// Bytes and Files are the version's size (see size); both nil when unknown.
 	Bytes *int64 `json:"bytes,omitempty"`
 	Files *int64 `json:"files,omitempty"`
 }
@@ -145,18 +145,45 @@ func list(ctx context.Context, c Catalog, keep func(graveler.RepositoryMetadata)
 	return out, nil
 }
 
-// size returns the totals recorded on commit, without reading any object. It returns nils when the
-// commit cannot be read or does not record both: a size is never worth failing the catalog for.
+// size returns commit's totals, without reading any object: the ones it records, else, for a merge
+// whose tree is exactly its source's, the source's. A release tags main's head, usually the merge of
+// an upload's pull request, which records none (PRD novelcore/kaos#3183 F-01). It returns nils when
+// the size is not known: a size is never worth failing the catalog for.
 func size(ctx context.Context, c Catalog, repo, commit string) (*int64, *int64) {
+	log := readCommit(ctx, c, repo, commit)
+	if log == nil {
+		return nil, nil
+	}
+	if b, f := totals(log.Metadata); b != nil {
+		return b, f
+	}
+	if len(log.Parents) != 2 {
+		return nil, nil
+	}
+	// The second parent is the merge's source, the first its destination. One step only.
+	src := readCommit(ctx, c, repo, log.Parents[1])
+	if src == nil || src.MetaRangeID != log.MetaRangeID {
+		return nil, nil
+	}
+	return totals(src.Metadata)
+}
+
+// readCommit returns commit, or nil when it cannot be read.
+func readCommit(ctx context.Context, c Catalog, repo, commit string) *catalog.CommitLog {
 	log, err := c.GetCommit(ctx, repo, commit)
 	if err != nil {
 		logging.FromContext(ctx).WithError(err).WithField("repository", repo).WithField("commit", commit).
 			Debug("Dataset size not read")
-		return nil, nil
+		return nil
 	}
+	return log
+}
+
+// totals parses the totals in md; both nil unless it records both.
+func totals(md catalog.Metadata) (*int64, *int64) {
 	// 63 bits: a non-negative value that fits an int64.
-	bytes, errBytes := strconv.ParseUint(log.Metadata[metaBytes], 10, 63)
-	files, errFiles := strconv.ParseUint(log.Metadata[metaFiles], 10, 63)
+	bytes, errBytes := strconv.ParseUint(md[metaBytes], 10, 63)
+	files, errFiles := strconv.ParseUint(md[metaFiles], 10, 63)
 	if errBytes != nil || errFiles != nil {
 		return nil, nil
 	}
