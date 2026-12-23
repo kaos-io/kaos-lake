@@ -29,13 +29,23 @@ type Catalog interface {
 	GetRepositoryMetadata(ctx context.Context, repository string) (graveler.RepositoryMetadata, error)
 	ListTags(ctx context.Context, repositoryID string, prefix string, limit int, after string) ([]*catalog.Tag, bool, error)
 	GetBranchReference(ctx context.Context, repositoryID string, branch string) (string, error)
+	GetCommit(ctx context.Context, repositoryID string, reference string) (*catalog.CommitLog, error)
 }
+
+// The totals kaos-lib records on a commit it seals, as decimal strings (PRD novelcore/kaos#3183).
+const (
+	metaBytes = "kaos.bytes"
+	metaFiles = "kaos.files"
+)
 
 // Version is one version of a dataset: a release people numbered (vN), or a commit someone named
 // with any other tag (PRD novelcore/kaos#1911 D-03).
 type Version struct {
 	Tag    string `json:"tag"`
 	Commit string `json:"commit"`
+	// Bytes and Files are the version's size; both nil when the commit does not record it.
+	Bytes *int64 `json:"bytes,omitempty"`
+	Files *int64 `json:"files,omitempty"`
 }
 
 // Dataset is one dataset of the catalog.
@@ -49,6 +59,9 @@ type Dataset struct {
 	Template    string    `json:"template,omitempty"` // kaos.template, when made from one
 	Latest      string    `json:"latest,omitempty"`   // main's head commit
 	Versions    []Version `json:"versions"`           // vN newest first, then named versions by name
+	// LatestBytes and LatestFiles are the size at Latest; both nil when unknown.
+	LatestBytes *int64 `json:"latestBytes,omitempty"`
+	LatestFiles *int64 `json:"latestFiles,omitempty"`
 }
 
 // List returns the datasets (dataset-* repositories labelled a dataset) with their versions.
@@ -70,7 +83,7 @@ func SharedWith(ctx context.Context, c Catalog, projects []string) ([]Dataset, e
 	return out, err
 }
 
-// listParallel bounds the per-dataset reads (metadata, tags, branch head) in flight at once.
+// listParallel bounds the datasets being read (metadata, tags, branch head, commits) at once.
 const listParallel = 8
 
 // list returns the datasets whose metadata keep accepts, in the catalog's order.
@@ -108,8 +121,13 @@ func list(ctx context.Context, c Catalog, keep func(graveler.RepositoryMetadata)
 			if d.Versions, err = versions(gctx, c, r.Name); err != nil {
 				return err
 			}
+			for i := range d.Versions {
+				v := &d.Versions[i]
+				v.Bytes, v.Files = size(gctx, c, r.Name, v.Commit)
+			}
 			if head, err := c.GetBranchReference(gctx, r.Name, r.DefaultBranch); err == nil {
 				d.Latest = head
+				d.LatestBytes, d.LatestFiles = size(gctx, c, r.Name, head)
 			}
 			found[i] = d
 			return nil
@@ -125,6 +143,25 @@ func list(ctx context.Context, c Catalog, keep func(graveler.RepositoryMetadata)
 		}
 	}
 	return out, nil
+}
+
+// size returns the totals recorded on commit, without reading any object. It returns nils when the
+// commit cannot be read or does not record both: a size is never worth failing the catalog for.
+func size(ctx context.Context, c Catalog, repo, commit string) (*int64, *int64) {
+	log, err := c.GetCommit(ctx, repo, commit)
+	if err != nil {
+		logging.FromContext(ctx).WithError(err).WithField("repository", repo).WithField("commit", commit).
+			Debug("Dataset size not read")
+		return nil, nil
+	}
+	// 63 bits: a non-negative value that fits an int64.
+	bytes, errBytes := strconv.ParseUint(log.Metadata[metaBytes], 10, 63)
+	files, errFiles := strconv.ParseUint(log.Metadata[metaFiles], 10, 63)
+	if errBytes != nil || errFiles != nil {
+		return nil, nil
+	}
+	b, f := int64(bytes), int64(files)
+	return &b, &f
 }
 
 // versions lists repo's vN tags, newest first, then every other tag by name, as named versions.

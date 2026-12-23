@@ -68,6 +68,10 @@ func (c *counting) GetBranchReference(context.Context, string, string) (string, 
 	return "h", nil
 }
 
+func (c *counting) GetCommit(context.Context, string, string) (*catalog.CommitLog, error) {
+	return &catalog.CommitLog{}, nil
+}
+
 func newCounting() *counting {
 	c := &counting{}
 	c.version.Store("v1")

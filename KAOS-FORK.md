@@ -124,6 +124,11 @@ To release, open a pull request that bumps `kaos/VERSION`.
   description, location, main's head, and versions: `vN` newest first, then every other tag by name
   as a named version, never the `k-*` tags of kept runs, PRD novelcore/kaos#1911 D-03) to pods of those namespaces by
   their service-account token, any account, acting as no user. It never serves data.
+  Each version carries its size, `bytes` and `files`, and each dataset `latestBytes` and `latestFiles`
+  for main's head (PRD novelcore/kaos#3183 F-01). They come from the commit's metadata (`kaos.bytes`,
+  `kaos.files`), one commit read each and no object listing; when the commit cannot be read, or does
+  not hold both as non-negative integers, the fields are left out. Shared datasets carry what the
+  owner's lakeFS sends, nothing from an older one.
   The project's own datasets are listed once per 5 s (PRD novelcore/kaos#1911 AC-24, `datacatalog.Cache`):
   concurrent reads share one pass over the data store (single flight, run under its own 2 min bound,
   so one reader leaving fails no other), up to 8 datasets are read in parallel, a failed pass is never
@@ -373,7 +378,7 @@ To release, open a pull request that bumps `kaos/VERSION`.
 - **"Shared with this project" on the Datasets page** (PRD novelcore/kaos#1283 F-12, release
   `1.86.0-kaos.20`). `GET /kaos/v1/shared-with-us`, behind the API's authentication, answers
   `{"project": <own>, "datasets": [{name: "<owner>/<repo>", owner, repo, location, description,
-  template, latest, versions: [{tag, commit}], url: "<owner's public lakeFS url>/repositories/<repo>/objects"}],
+  template, latest, versions: [{tag, commit, bytes?, files?}], url: "<owner's public lakeFS url>/repositories/<repo>/objects"}],
   "notes": [{owner, note}]}` from the same aggregation and cache as `/kaos/v1/catalog`
   (`Aggregator.Collect`; the catalog's `Shared` flattens it), so the page never adds requests to
   peers. An owner that is down, too old, or served from its stale copy gets a note instead of an
