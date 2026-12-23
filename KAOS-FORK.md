@@ -127,8 +127,12 @@ To release, open a pull request that bumps `kaos/VERSION`.
   Each version carries its size, `bytes` and `files`, and each dataset `latestBytes` and `latestFiles`
   for main's head (PRD novelcore/kaos#3183 F-01). They come from the commit's metadata (`kaos.bytes`,
   `kaos.files`), one commit read each and no object listing; when the commit cannot be read, or does
-  not hold both as non-negative integers, the fields are left out. Shared datasets carry what the
-  owner's lakeFS sends, nothing from an older one.
+  not hold both as non-negative integers, the fields are left out. A merge commit records none (a
+  release usually tags one, the merge of an upload's pull request): when a commit without totals has
+  exactly two parents, the second (the merge's source) is read too, and its totals are used if it has
+  the same meta-range id as the merge, so the tree is the same. Never the first parent, never a
+  further step; a merge into a main that had moved stays without a size. Shared datasets carry what
+  the owner's lakeFS sends, nothing from an older one.
   The project's own datasets are listed once per 5 s (PRD novelcore/kaos#1911 AC-24, `datacatalog.Cache`):
   concurrent reads share one pass over the data store (single flight, run under its own 2 min bound,
   so one reader leaving fails no other), up to 8 datasets are read in parallel, a failed pass is never
