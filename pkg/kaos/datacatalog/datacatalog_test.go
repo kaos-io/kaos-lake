@@ -43,6 +43,10 @@ func (fake) GetBranchReference(_ context.Context, r, b string) (string, error) {
 	return "head-" + r, nil
 }
 
+func (fake) GetCommit(context.Context, string, string) (*catalog.CommitLog, error) {
+	return &catalog.CommitLog{}, nil
+}
+
 func TestList(t *testing.T) {
 	got, err := datacatalog.List(t.Context(), fake{})
 	require.NoError(t, err)

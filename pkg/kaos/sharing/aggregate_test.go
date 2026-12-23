@@ -4,6 +4,7 @@ package sharing_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -101,6 +102,17 @@ func TestAggregator_NamesAndOwner(t *testing.T) {
 	require.Equal(t, []datacatalog.Dataset{roads,
 		{Name: "cars/dataset-empty", Owner: "cars", Versions: []datacatalog.Version{}}}, got)
 	require.Equal(t, "Bearer machine-token", cars.auth, "the minted machine token, never an access key")
+}
+
+// PRD novelcore/kaos#3183 F-01: sizes a peer sends pass through; an older peer sends none and
+// none appear.
+func TestAggregator_Sizes(t *testing.T) {
+	cars := newPeer(t, "cars", `{"owner":"cars","datasets":[{"name":"dataset-roads","latest":"h1","latestBytes":0,"latestFiles":0,
+	 "versions":[{"tag":"v2","commit":"c2","bytes":1234,"files":5},{"tag":"v1","commit":"c1"}]}]}`)
+	raw, err := json.Marshal(aggregator(newClock(), cars).Shared(t.Context()))
+	require.NoError(t, err)
+	require.JSONEq(t, `[{"name":"cars/dataset-roads","owner":"cars","latest":"h1","latestBytes":0,"latestFiles":0,
+	 "versions":[{"tag":"v2","commit":"c2","bytes":1234,"files":5},{"tag":"v1","commit":"c1"}]}]`, string(raw))
 }
 
 // A peer answering for another owner is not believed.
