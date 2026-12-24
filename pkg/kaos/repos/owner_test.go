@@ -12,11 +12,13 @@ import (
 	"github.com/treeverse/lakefs/pkg/kaos/repos"
 )
 
-// AC-50, AC-52: a dataset gets both labels from a known email; anything else gets none.
+// AC-50, AC-52: a dataset gets both labels from a username; anything else gets none.
 func TestCreatorLabels(t *testing.T) {
 	require.Equal(t, map[string]string{repos.KeyOwner: "alice@acme.com", repos.KeyCreatedBy: "alice@acme.com"},
 		repos.CreatorLabels("dataset-cars", "alice@acme.com"))
-	require.Empty(t, repos.CreatorLabels("dataset-cars", ""), "no person, or the email is not known")
+	require.Equal(t, map[string]string{repos.KeyOwner: "acme-bob", repos.KeyCreatedBy: "acme-bob"},
+		repos.CreatorLabels("dataset-cars", "acme-bob"))
+	require.Empty(t, repos.CreatorLabels("dataset-cars", ""), "no signed-in account")
 	require.Empty(t, repos.CreatorLabels("dataset-cars", "a,b@acme.com"), "not a valid owner")
 	require.Empty(t, repos.CreatorLabels("scratch", "alice@acme.com"), "not a dataset")
 	require.Empty(t, repos.CreatorLabels("dataset-ab", "alice@acme.com"), "not a dataset's name")

@@ -99,19 +99,19 @@ To release, open a pull request that bumps `kaos/VERSION`.
   shared any more. With `kaos.token_identity.project` and `consumer_claim_prefixes` set, a token
   whose role claims name another project of the organisation joins that project's group while it
   exists (F-12). The web UI shows location and sharing badges and a Share form on each dataset.
-- **A dataset's owner, creator and tags** (PRD novelcore/kaos#2777 F-23, D-12). When a person creates
-  a `dataset-*` repository, whatever the tool, it is created with `kaos.owner` and `kaos.created_by`,
-  both the email of the person's token (`repos.CreatorLabels`, `tokenid.PersonEmail`).
+- **A dataset's owner, creator and tags** (PRD novelcore/kaos#2777 F-23, D-12). When an account of
+  the identity provider, a person or a machine account, creates a `dataset-*` repository, whatever the
+  tool, it is created with `kaos.owner` and `kaos.created_by`, both the account's platform username
+  (`repos.CreatorLabels`, `tokenid.LoginName`): its lake user name, which is the token's email claim,
+  without the `@svc.kubecore` the platform adds to a login that is not an email.
   `kaos.created_by` is a platform key and never changes; `kaos.owner` (1 to 254 characters, no comma,
   no control character) and `kaos.tags` (at most 20 comma-separated words of 1 to 32 lowercase
   letters, digits and hyphens) are changed by whoever may change the description. Neither owner nor
-  creator is written for what the platform declares, for an app or a machine user, or when the
-  token's email claim is the platform's made-up `<login>@svc.kubecore`: an access token (kaosctl) of a
-  person whose login name is not an email has that one. Datasets made before are not labelled.
-  The labels are written before the repository's record, bare creation included
-  (`CreateBareRepositoryWithMetadata` in `pkg/catalog`, `pkg/graveler`, `pkg/graveler/ref`), so a
-  creation either has them or fails. A dataset left without an owner for lack of an email is logged at
-  info with the repository and the user.
+  creator is written for what the platform declares, or for what an app, a peer or the admin creates.
+  Datasets made before are not labelled. The labels are written before the repository's record, bare
+  creation included (`CreateBareRepositoryWithMetadata` in `pkg/catalog`, `pkg/graveler`,
+  `pkg/graveler/ref`), so a creation either has them or fails. A username that cannot be an owner
+  leaves the dataset without one, logged at info with the repository and the user.
 - **Dataset layouts** (PRD novelcore/kaos#1283 F-04/F-05). A layout is a declarative spec
   (`layout.yaml`, schema `pkg/kaos/templates/shared/layout.schema.json`): name, title, description,
   version, parameters, a starter skeleton with `{{placeholders}}`, validation rules (required and

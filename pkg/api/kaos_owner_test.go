@@ -28,20 +28,34 @@ import (
 	"github.com/treeverse/lakefs/pkg/logging"
 )
 
-// AC-50 to AC-52: the lake records who creates a dataset, and only when that is a person whose
-// email it knows. The test's auth service knows one user, admin, so every caller has that name.
-func TestController_DatasetOwner(t *testing.T) {
-	handler, deps := setupHandler(t)
-	createDefaultAdminUser(t, setupClientByEndpoint(t, setupServer(t, handler).URL, "", ""))
+// ownerLake is a server with the multi-user auth service and policies the platform runs with. as
+// returns a client that acts as a new user of a group; create makes a repository and returns its labels.
+func ownerLake(t *testing.T) (as func(username, source, group string) apigen.ClientWithResponsesInterface,
+	create func(clt apigen.ClientWithResponsesInterface, name string, bare bool) graveler.RepositoryMetadata,
+	deps *dependencies, lines *infoLines) {
+	t.Helper()
 	ctx := t.Context()
-	as := func(source, email string) apigen.ClientWithResponsesInterface {
-		user := &model.User{Username: "admin", Source: source, Email: &email}
+	var svc auth.Service
+	lines = &infoLines{}
+	handler, deps := setupHandlerWith(t, func(store kv.Store) auth.Service {
+		svc = &multiuser.Service{AuthService: acl.NewAuthService(store, crypt.NewSecretStore([]byte("k")), authparams.ServiceCache{})}
+		return svc
+	}, &infoLog{lines: lines})
+	require.NoError(t, setup.CreateRBACBaseGroups(ctx, svc, time.Now()))
+	_, err := declared.Reconcile(ctx, svc, nil, 0) // the policy that lets Developers create and label datasets
+	require.NoError(t, err)
+	as = func(username, source, group string) apigen.ClientWithResponsesInterface {
+		_, err := svc.CreateUser(ctx, &model.User{Username: username, Email: &username, Source: source, CreatedAt: time.Now()})
+		require.NoError(t, err)
+		require.NoError(t, svc.AddUserToGroup(ctx, username, group))
+		user, err := svc.GetUser(ctx, username)
+		require.NoError(t, err)
 		server := setupServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			handler.ServeHTTP(w, r.WithContext(auth.WithUser(r.Context(), user)))
 		}))
 		return setupClientByEndpoint(t, server.URL, "", "")
 	}
-	create := func(clt apigen.ClientWithResponsesInterface, name string, bare bool) graveler.RepositoryMetadata {
+	create = func(clt apigen.ClientWithResponsesInterface, name string, bare bool) graveler.RepositoryMetadata {
 		resp, err := clt.CreateRepositoryWithResponse(ctx, &apigen.CreateRepositoryParams{Bare: &bare}, apigen.CreateRepositoryJSONRequestBody{
 			DefaultBranch: apiutil.Ptr("main"), Name: name, StorageNamespace: onBlock(deps, name),
 		})
@@ -50,15 +64,40 @@ func TestController_DatasetOwner(t *testing.T) {
 		require.NoError(t, err)
 		return md
 	}
-	const alice = "alice@acme.com"
-	person := as(tokenid.UserSource, alice)
-	both := graveler.RepositoryMetadata{repos.KeyOwner: alice, repos.KeyCreatedBy: alice}
+	return as, create, deps, lines
+}
 
-	require.Equal(t, both, create(person, "dataset-owned", false))
-	require.Equal(t, both, create(person, "dataset-owned-bare", true))
+// AC-50 to AC-52: the lake records the platform username of the account that creates a dataset, and
+// nothing for an app or the admin.
+func TestController_DatasetOwner(t *testing.T) {
+	ctx := t.Context()
+	as, create, deps, lines := ownerLake(t)
+	const alice = "alice@acme.com"
+	person := as(alice, tokenid.UserSource, setup.DevelopersGroup)
+	both := func(name string) graveler.RepositoryMetadata {
+		return graveler.RepositoryMetadata{repos.KeyOwner: name, repos.KeyCreatedBy: name}
+	}
+
+	require.Equal(t, both(alice), create(person, "dataset-owned", false))
+	require.Equal(t, both(alice), create(person, "dataset-owned-bare", true))
 	require.Empty(t, create(person, "owned-scratch", false), "not a dataset")
-	require.Empty(t, create(as("", "kaos-app-yolo@acme.com"), "dataset-by-app", false), "an app")
-	require.Empty(t, create(as(tokenid.UserSource, "vision-mlflow-svc-1@svc.kubecore"), "dataset-by-machine", false), "a machine user")
+	require.Equal(t, both("acme-bob"),
+		create(as("acme-bob@svc.kubecore", tokenid.UserSource, setup.DevelopersGroup), "dataset-by-login", false), "a login that is not an email")
+	require.Equal(t, both("vision-mlflow-svc-12"),
+		create(as("vision-mlflow-svc-12@svc.kubecore", tokenid.UserSource, setup.AdminsGroup), "dataset-by-machine", false), "a machine account")
+	require.Empty(t, create(as("kaos-app-yolo", "", setup.DevelopersGroup), "dataset-by-app", false), "an app")
+	require.Empty(t, create(as("admin", "internal", setup.AdminsGroup), "dataset-by-admin", false), "the admin")
+	require.Empty(t, lines.about("dataset-by-app"))
+
+	// A username that cannot be an owner: no labels, and the log says so.
+	nameless := as("@svc.kubecore", tokenid.UserSource, setup.DevelopersGroup)
+	for name, bare := range map[string]bool{"dataset-ownerless": false, "dataset-ownerless-bare": true} {
+		require.Empty(t, create(nameless, name, bare))
+		logged := lines.about(name)
+		require.Len(t, logged, 1, name)
+		require.Equal(t, "@svc.kubecore", logged[0]["user"])
+		require.Contains(t, logged[0]["msg"], "No owner recorded")
+	}
 
 	set := func(md map[string]string) *apigen.SetRepositoryMetadataResponse {
 		resp, err := person.SetRepositoryMetadataWithResponse(ctx, "dataset-owned", apigen.SetRepositoryMetadataJSONRequestBody{
@@ -97,37 +136,10 @@ func TestController_DatasetOwner(t *testing.T) {
 	require.Equal(t, http.StatusNoContent, del(repos.KeyOwner))
 }
 
-// AC-51 with the server's own multi-user service and policies: a Developer of the project changes
-// a dataset's owner, a Viewer does not. A Developer whose token has no email of theirs creates a
-// dataset without an owner, and the log says so.
+// AC-51: a Developer of the project changes a dataset's owner, a Viewer does not.
 func TestController_DatasetOwnerRights(t *testing.T) {
 	ctx := t.Context()
-	var svc auth.Service
-	log := &infoLog{lines: &infoLines{}}
-	handler, deps := setupHandlerWith(t, func(store kv.Store) auth.Service {
-		svc = &multiuser.Service{AuthService: acl.NewAuthService(store, crypt.NewSecretStore([]byte("k")), authparams.ServiceCache{})}
-		return svc
-	}, log)
-	require.NoError(t, setup.CreateRBACBaseGroups(ctx, svc, time.Now()))
-	_, err := declared.Reconcile(ctx, svc, nil, 0) // the policy that lets Developers create and label datasets
-	require.NoError(t, err)
-	as := func(email, group string) apigen.ClientWithResponsesInterface {
-		_, err := svc.CreateUser(ctx, &model.User{Username: email, Email: &email, Source: tokenid.UserSource, CreatedAt: time.Now()})
-		require.NoError(t, err)
-		require.NoError(t, svc.AddUserToGroup(ctx, email, group))
-		user, err := svc.GetUser(ctx, email)
-		require.NoError(t, err)
-		server := setupServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			handler.ServeHTTP(w, r.WithContext(auth.WithUser(r.Context(), user)))
-		}))
-		return setupClientByEndpoint(t, server.URL, "", "")
-	}
-	create := func(clt apigen.ClientWithResponsesInterface, name string, bare bool) {
-		resp, err := clt.CreateRepositoryWithResponse(ctx, &apigen.CreateRepositoryParams{Bare: &bare}, apigen.CreateRepositoryJSONRequestBody{
-			DefaultBranch: apiutil.Ptr("main"), Name: name, StorageNamespace: onBlock(deps, name),
-		})
-		verifyResponseOK(t, resp, err)
-	}
+	as, create, deps, _ := ownerLake(t)
 	setOwner := func(clt apigen.ClientWithResponsesInterface, owner string) int {
 		resp, err := clt.SetRepositoryMetadataWithResponse(ctx, "dataset-rights", apigen.SetRepositoryMetadataJSONRequestBody{
 			Metadata: apigen.RepositoryMetadataSet_Metadata{AdditionalProperties: map[string]string{repos.KeyOwner: owner}},
@@ -141,28 +153,12 @@ func TestController_DatasetOwnerRights(t *testing.T) {
 		return md[repos.KeyOwner]
 	}
 
-	create(as("alice@acme.com", setup.DevelopersGroup), "dataset-rights", false)
+	create(as("alice@acme.com", tokenid.UserSource, setup.DevelopersGroup), "dataset-rights", false)
 	require.Equal(t, "alice@acme.com", owner())
-	require.Empty(t, log.lines.about("dataset-rights"))
-
-	const noEmail = "acme-bob@svc.kubecore"
-	developer := as(noEmail, setup.DevelopersGroup)
-	require.Equal(t, http.StatusNoContent, setOwner(developer, "bob@acme.com"))
-	require.Equal(t, "bob@acme.com", owner())
-	viewer := as("carol@acme.com", setup.ViewersGroup)
-	require.Equal(t, http.StatusUnauthorized, setOwner(viewer, "carol@acme.com"))
-	require.Equal(t, "bob@acme.com", owner(), "a Viewer changes nothing")
-
-	for name, bare := range map[string]bool{"dataset-ownerless": false, "dataset-ownerless-bare": true} {
-		create(developer, name, bare)
-		md, err := deps.catalog.GetRepositoryMetadata(ctx, name)
-		require.NoError(t, err)
-		require.Empty(t, md)
-		lines := log.lines.about(name)
-		require.Len(t, lines, 1, name)
-		require.Equal(t, noEmail, lines[0]["user"])
-		require.Contains(t, lines[0]["msg"], "No owner recorded")
-	}
+	require.Equal(t, http.StatusNoContent, setOwner(as("acme-bob@svc.kubecore", tokenid.UserSource, setup.DevelopersGroup), "acme-bob"))
+	require.Equal(t, "acme-bob", owner())
+	require.Equal(t, http.StatusUnauthorized, setOwner(as("carol@acme.com", tokenid.UserSource, setup.ViewersGroup), "carol@acme.com"))
+	require.Equal(t, "acme-bob", owner(), "a Viewer changes nothing")
 }
 
 // infoLog is a logger that keeps its info lines with their fields.

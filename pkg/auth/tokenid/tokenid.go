@@ -76,21 +76,23 @@ func New(cfg config.KAOSTokenIdentity, svc auth.Service) (*Identity, error) {
 // app (kaos-app-*), not a peer (kaos-peer-*), not the admin.
 const UserSource = "zitadel"
 
-// loginDomain ends the email claim the platform makes up for an account whose token has no email:
-// <login>@svc.kubecore (kubecore-operator, the organisation's addGroupsClaim action). The project's
-// machine users have it, and so do people whose login name is not an email, when they call with an
-// access token.
+// loginDomain is what the platform adds to a login name that is not an email to make a token's email
+// claim: <login>@svc.kubecore (kubecore-operator, the organisation's addGroupsClaim action).
 const loginDomain = "@svc.kubecore"
 
-// PersonEmail returns the email of the person user is, from the token that made it (sync). Empty
-// when user is no person signed in through the identity provider (an app, a peer, the admin, a
-// machine user) or when the token did not carry the person's email.
-func PersonEmail(user *model.User) string {
-	if user == nil || user.Source != UserSource || user.Email == nil ||
-		strings.HasSuffix(strings.ToLower(*user.Email), loginDomain) {
+// LoginName returns the platform username of the account user was made from (sync): the user's name
+// here, the token's email claim, without the suffix the platform added. The token's
+// preferred_username is not kept. Empty when user was not made from an identity-provider token (an
+// app, a peer, the admin).
+func LoginName(user *model.User) string {
+	if user == nil || user.Source != UserSource {
 		return ""
 	}
-	return *user.Email
+	name := user.Username
+	if at := len(name) - len(loginDomain); at >= 0 && strings.EqualFold(name[at:], loginDomain) {
+		return name[:at]
+	}
+	return name
 }
 
 // Owns reports whether token claims to come from this issuer. It does not verify anything.

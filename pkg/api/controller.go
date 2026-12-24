@@ -2328,10 +2328,10 @@ func (c *Controller) CreateRepository(w http.ResponseWriter, r *http.Request, bo
 		defaultBranch = "main"
 	}
 
-	// Modified by KAOS: a dataset a person creates carries its owner and creator (PRD
+	// Modified by KAOS: a dataset a signed-in account creates carries its owner and creator (PRD
 	// novelcore/kaos#2777 D-12); empty for anything else.
 	caller, _ := auth.GetUser(ctx)
-	creatorLabels := repos.CreatorLabels(body.Name, tokenid.PersonEmail(caller))
+	creatorLabels := repos.CreatorLabels(body.Name, tokenid.LoginName(caller))
 
 	// create a bare repository is plumbing request, we don't need to check for the storage namespace
 	createBareRepo := swag.BoolValue(params.Bare)
@@ -2343,7 +2343,7 @@ func (c *Controller) CreateRepository(w http.ResponseWriter, r *http.Request, bo
 		if c.handleAPIError(ctx, w, r, err) {
 			return
 		}
-		c.logNoOwner(ctx, body.Name, caller) // Modified by KAOS
+		c.logNoOwner(ctx, body.Name, caller, creatorLabels) // Modified by KAOS
 		response := apigen.Repository{
 			CreationDate:     repo.CreationDate.Unix(),
 			DefaultBranch:    repo.DefaultBranch,
@@ -2393,7 +2393,7 @@ func (c *Controller) CreateRepository(w http.ResponseWriter, r *http.Request, bo
 		return
 	}
 
-	c.logNoOwner(ctx, body.Name, caller) // Modified by KAOS
+	c.logNoOwner(ctx, body.Name, caller, creatorLabels) // Modified by KAOS
 
 	if sampleData {
 		// add sample data, hooks, etc.
@@ -2427,15 +2427,14 @@ func (c *Controller) CreateRepository(w http.ResponseWriter, r *http.Request, bo
 	writeResponse(w, r, http.StatusCreated, response)
 }
 
-// logNoOwner says that a dataset someone signed in through the identity provider just created has no
-// owner, because their token did not carry their email. Modified by KAOS (PRD novelcore/kaos#2777 D-12).
-func (c *Controller) logNoOwner(ctx context.Context, repository string, caller *model.User) {
-	if caller == nil || caller.Source != tokenid.UserSource || tokenid.PersonEmail(caller) != "" ||
-		!repos.ValidName(repository, repos.DatasetPrefix) {
+// logNoOwner says that a dataset an account of the identity provider just created has no owner,
+// because its username cannot be one. Modified by KAOS (PRD novelcore/kaos#2777 D-12).
+func (c *Controller) logNoOwner(ctx context.Context, repository string, caller *model.User, labels map[string]string) {
+	if len(labels) > 0 || caller == nil || caller.Source != tokenid.UserSource || !repos.ValidName(repository, repos.DatasetPrefix) {
 		return
 	}
 	c.Logger.WithContext(ctx).WithFields(logging.Fields{"repository": repository, "user": caller.Username}).
-		Info("No owner recorded for the new dataset: the caller's token does not carry a person's email")
+		Info("No owner recorded for the new dataset: the caller's username is empty or not a valid owner")
 }
 
 func (c *Controller) validateStorageNamespace(storageID, storageNamespace string) error {

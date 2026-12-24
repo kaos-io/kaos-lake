@@ -51,10 +51,10 @@ const (
 	// KeySharedWith lists the projects that may read a dataset, comma-separated (D-09). Only the
 	// owning project's admins set it: the API asks for the delete-repository right.
 	KeySharedWith = "kaos.shared_with"
-	// KeyOwner is who answers for a dataset: at first the person who created it (CreatorLabels),
+	// KeyOwner is who answers for a dataset: at first the account that created it (CreatorLabels),
 	// then whoever the project's developers name (PRD novelcore/kaos#2777 F-23, D-12).
 	KeyOwner = "kaos.owner"
-	// KeyCreatedBy is the email of the person who created a dataset. Set by the platform only, at
+	// KeyCreatedBy is the platform username of the account that created a dataset. Set by the platform only, at
 	// creation, and never changed (D-12).
 	KeyCreatedBy = "kaos.created_by"
 	// KeyTags is a comma-separated list of short words people set on a dataset (D-12).
@@ -125,14 +125,14 @@ func validateTags(value string) error {
 	return nil
 }
 
-// CreatorLabels are the labels of repository name when the person with this email creates it: its
-// owner and its creator (PRD novelcore/kaos#2777 D-12). None when name is not a dataset's, or when
-// email is empty (no person, or the email is not known) or has no valid form: nothing is guessed.
-func CreatorLabels(name, email string) map[string]string {
-	if !ValidName(name, DatasetPrefix) || validateOwner(email) != nil {
+// CreatorLabels are the labels of repository name when the account with this platform username
+// creates it: its owner and its creator (PRD novelcore/kaos#2777 D-12). None when name is not a
+// dataset's, or when username is empty (no signed-in account) or cannot be an owner.
+func CreatorLabels(name, username string) map[string]string {
+	if !ValidName(name, DatasetPrefix) || validateOwner(username) != nil {
 		return nil
 	}
-	return map[string]string{KeyOwner: email, KeyCreatedBy: email}
+	return map[string]string{KeyOwner: username, KeyCreatedBy: username}
 }
 
 // commaList splits a comma-separated value; empty and repeated items are dropped.
