@@ -11,15 +11,20 @@ import (
 	"net/url"
 )
 
+// Path is where Handler is served.
+const Path = "/kaos/v1/ui"
+
 // Handler answers GET /kaos/v1/ui with {"console_url": "...", "mlflow_url": "...",
-// "legacy_repository": "...", "meluxina": bool, "project": "...", "kaos_lib_support": {...}}. None is a secret, so the answer needs no sign-in
+// "legacy_repository": "...", "meluxina": bool, "storage": bool, "project": "...", "kaos_lib_support": {...}}. None is a secret, so the answer needs no sign-in
 // (the header shows before sign-in too). Meluxina says whether this lakeFS serves the MeluXina view
-// (/kaos/v1/meluxina), so the UI shows its tab only then.
+// (/kaos/v1/meluxina), so the UI shows its tab only then; Storage, whether it serves the stored sizes
+// (/kaos/v1/storage).
 type Handler struct {
 	ConsoleURL       string
 	MLflowURL        string
 	LegacyRepository string
 	Meluxina         bool
+	Storage          bool
 	// Project is this lakeFS's own project (kaos.token_identity.project), so links back to the
 	// console open its pages for this project.
 	Project string
@@ -52,6 +57,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 		"mlflow_url":        link(h.MLflowURL),
 		"legacy_repository": h.LegacyRepository,
 		"meluxina":          h.Meluxina,
+		"storage":           h.Storage,
 		"project":           h.Project,
 	}
 	if len(h.KaosLibSupport) > 0 {

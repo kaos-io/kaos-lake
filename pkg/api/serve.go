@@ -26,6 +26,7 @@ import (
 	"github.com/treeverse/lakefs/pkg/kaos/datacatalog"
 	"github.com/treeverse/lakefs/pkg/kaos/meluxina"
 	"github.com/treeverse/lakefs/pkg/kaos/sharing"
+	"github.com/treeverse/lakefs/pkg/kaos/storagesize"
 	"github.com/treeverse/lakefs/pkg/kaos/templates"
 	"github.com/treeverse/lakefs/pkg/kaos/uiconfig"
 	"github.com/treeverse/lakefs/pkg/logging"
@@ -77,8 +78,10 @@ func Serve(
 	cookieAuthConfig := auth.CookieAuthConfig(cfg.AuthConfig().GetBaseAuthConfig().CookieAuthVerification)
 	r := chi.NewRouter()
 	// Modified by KAOS: the KAOS console reads this API from the browser with a bearer token, GET
-	// only, from the origins in kaos.ui.cors_origins (pkg/kaos/cors, PRD novelcore/kaos#1283).
-	r.Use(cors.Middleware(cfg.GetBaseConfig().KAOS.UI.CORSOrigins, apiutil.BaseURL+"/"))
+	// only, from the origins in kaos.ui.cors_origins (pkg/kaos/cors, PRD novelcore/kaos#1283), and
+	// so are the KAOS routes it shows (PRD novelcore/kaos#2777 F-25).
+	r.Use(cors.Middleware(cfg.GetBaseConfig().KAOS.UI.CORSOrigins, apiutil.BaseURL+"/",
+		meluxina.Path, uiconfig.Path, storagesize.Path))
 	apiRouter := r.With(
 		OapiRequestValidatorWithOptions(swagger, &openapi3filter.Options{
 			AuthenticationFunc: openapi3filter.NoopAuthenticationFunc,
@@ -156,7 +159,7 @@ func Serve(
 				panic(err)
 			}
 			r.Post("/kaos/v1/meluxina/snapshot", h.Post)
-			r.With(authMW).Get("/kaos/v1/meluxina", h.Get)
+			r.With(authMW).Get(meluxina.Path, h.Get)
 		}
 	}
 	// Modified by KAOS: cross-project dataset sharing (pkg/kaos/sharing, PRD novelcore/kaos#1283
@@ -213,13 +216,19 @@ func Serve(
 		Store:                  &templates.CatalogStore{Catalog: catalog, Blocks: catalog.BlockAdapter},
 		Auth:                   authService,
 	}
+	// Modified by KAOS: what the bucket holds for each repository, to signed-in people for the
+	// repositories they may read (pkg/kaos/storagesize, PRD novelcore/kaos#2777 F-26).
+	if svc := storagesize.Active(); svc != nil {
+		r.With(sharingMW).Method(http.MethodGet, storagesize.Path, storagesize.Handler{Service: svc, Auth: authService})
+	}
 	// The header's link back to the KAOS console (kaos.ui.console_url) and the Model panel's links
 	// to MLflow (kaos.ui.mlflow_url).
-	r.Method(http.MethodGet, "/kaos/v1/ui", uiconfig.Handler{
+	r.Method(http.MethodGet, uiconfig.Path, uiconfig.Handler{
 		ConsoleURL:       cfg.GetBaseConfig().KAOS.UI.ConsoleURL,
 		MLflowURL:        cfg.GetBaseConfig().KAOS.UI.MLflowURL,
 		LegacyRepository: cfg.GetBaseConfig().KAOS.Repositories.LegacyRepository,
 		Meluxina:         meluxinaServed,
+		Storage:          storagesize.Active() != nil,
 		Project:          cfg.GetBaseConfig().KAOS.TokenIdentity.Project,
 		KaosLibSupport:   cfg.GetBaseConfig().KAOS.KaosLib.Support,
 	})

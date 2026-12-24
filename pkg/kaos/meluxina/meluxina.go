@@ -21,6 +21,9 @@ import (
 	"github.com/treeverse/lakefs/pkg/kv"
 )
 
+// Path is where the latest snapshot is read.
+const Path = "/kaos/v1/meluxina"
+
 const (
 	// MaxBodyBytes bounds a posted snapshot.
 	MaxBodyBytes = 2 << 20

@@ -40,6 +40,7 @@ import (
 	"github.com/treeverse/lakefs/pkg/kaos/meluxina"
 	"github.com/treeverse/lakefs/pkg/kaos/repos"
 	"github.com/treeverse/lakefs/pkg/kaos/sharing"
+	"github.com/treeverse/lakefs/pkg/kaos/storagesize"
 	"github.com/treeverse/lakefs/pkg/kv"
 	_ "github.com/treeverse/lakefs/pkg/kv/cosmosdb"
 	_ "github.com/treeverse/lakefs/pkg/kv/dynamodb"
@@ -243,6 +244,15 @@ var runCmd = &cobra.Command{
 		// Modified by KAOS: keep the latest MeluXina staging snapshot across restarts (PRD
 		// novelcore/kaos#1283 F-10).
 		meluxina.Configure(kvStore)
+
+		// Modified by KAOS: measure what the bucket holds per repository (PRD
+		// novelcore/kaos#2777 F-26).
+		if s := baseCfg.KAOS.Storage; s.Interval > 0 {
+			svc := storagesize.New(kvStore, c, c.BlockAdapter,
+				storagesize.Options{Interval: s.Interval, MaxObjects: s.MaxObjects}, logger)
+			storagesize.SetActive(svc)
+			go svc.Run(ctx)
+		}
 
 		// Modified by KAOS: read the datasets sibling projects share with this one (PRD
 		// novelcore/kaos#1283 F-12).
