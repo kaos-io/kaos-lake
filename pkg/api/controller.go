@@ -32,6 +32,7 @@ import (
 	"github.com/treeverse/lakefs/pkg/auth"
 	"github.com/treeverse/lakefs/pkg/auth/model"
 	"github.com/treeverse/lakefs/pkg/auth/setup"
+	"github.com/treeverse/lakefs/pkg/auth/tokenid"
 	"github.com/treeverse/lakefs/pkg/authentication"
 	"github.com/treeverse/lakefs/pkg/block"
 	"github.com/treeverse/lakefs/pkg/catalog"
@@ -2327,15 +2328,22 @@ func (c *Controller) CreateRepository(w http.ResponseWriter, r *http.Request, bo
 		defaultBranch = "main"
 	}
 
+	// Modified by KAOS: a dataset a signed-in account creates carries its owner and creator (PRD
+	// novelcore/kaos#2777 D-12); empty for anything else.
+	caller, _ := auth.GetUser(ctx)
+	creatorLabels := repos.CreatorLabels(body.Name, tokenid.LoginName(caller))
+
 	// create a bare repository is plumbing request, we don't need to check for the storage namespace
 	createBareRepo := swag.BoolValue(params.Bare)
 	if createBareRepo {
 		// create a bare repository. This is useful in conjunction with refs-restore to create a copy
 		// of another repository by e.g. copying the _lakefs/ directory and restoring its refs
-		repo, err := c.Catalog.CreateBareRepository(ctx, body.Name, storageID, storageNamespace, defaultBranch, swag.BoolValue(body.ReadOnly))
+		// Modified by KAOS: created with its labels, so it never exists without them.
+		repo, err := c.Catalog.CreateBareRepositoryWithMetadata(ctx, body.Name, storageID, storageNamespace, defaultBranch, swag.BoolValue(body.ReadOnly), creatorLabels)
 		if c.handleAPIError(ctx, w, r, err) {
 			return
 		}
+		c.logNoOwner(ctx, body.Name, caller, creatorLabels) // Modified by KAOS
 		response := apigen.Repository{
 			CreationDate:     repo.CreationDate.Unix(),
 			DefaultBranch:    repo.DefaultBranch,
@@ -2378,11 +2386,14 @@ func (c *Controller) CreateRepository(w http.ResponseWriter, r *http.Request, bo
 		}
 	}
 
-	newRepo, err := c.Catalog.CreateRepository(ctx, body.Name, storageID, storageNamespace, defaultBranch, swag.BoolValue(body.ReadOnly))
+	// Modified by KAOS: created with its labels, so it never exists without them.
+	newRepo, err := c.Catalog.CreateRepositoryWithMetadata(ctx, body.Name, storageID, storageNamespace, defaultBranch, swag.BoolValue(body.ReadOnly), creatorLabels)
 	if err != nil {
 		c.handleAPIError(ctx, w, r, fmt.Errorf("error creating repository: %w", err))
 		return
 	}
+
+	c.logNoOwner(ctx, body.Name, caller, creatorLabels) // Modified by KAOS
 
 	if sampleData {
 		// add sample data, hooks, etc.
@@ -2414,6 +2425,16 @@ func (c *Controller) CreateRepository(w http.ResponseWriter, r *http.Request, bo
 		ReadOnly:         swag.Bool(newRepo.ReadOnly),
 	}
 	writeResponse(w, r, http.StatusCreated, response)
+}
+
+// logNoOwner says that a dataset an account of the identity provider just created has no owner,
+// because its username cannot be one. Modified by KAOS (PRD novelcore/kaos#2777 D-12).
+func (c *Controller) logNoOwner(ctx context.Context, repository string, caller *model.User, labels map[string]string) {
+	if len(labels) > 0 || caller == nil || caller.Source != tokenid.UserSource || !repos.ValidName(repository, repos.DatasetPrefix) {
+		return
+	}
+	c.Logger.WithContext(ctx).WithFields(logging.Fields{"repository": repository, "user": caller.Username}).
+		Info("No owner recorded for the new dataset: the caller's username is empty or not a valid owner")
 }
 
 func (c *Controller) validateStorageNamespace(storageID, storageNamespace string) error {

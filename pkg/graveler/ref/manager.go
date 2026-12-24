@@ -236,17 +236,21 @@ func (m *Manager) CreateRepositoryWithMetadata(ctx context.Context, repositoryID
 	if err != nil {
 		return nil, err
 	}
+	return m.CreateBareRepositoryWithMetadata(ctx, repositoryID, repository, metadata)
+}
+
+// CreateBareRepositoryWithMetadata is CreateBareRepository for a repository that carries metadata
+// from the moment it exists. Modified by KAOS (PRD novelcore/kaos#2777 D-12): the metadata comes
+// before the record, as in CreateRepositoryWithMetadata.
+func (m *Manager) CreateBareRepositoryWithMetadata(ctx context.Context, repositoryID graveler.RepositoryID, repository graveler.Repository, metadata graveler.RepositoryMetadata) (*graveler.RepositoryRecord, error) {
 	if len(metadata) > 0 {
-		err = kv.SetMsg(ctx, m.kvStore, graveler.RepoPartition(repo), []byte(graveler.RepoMetadataPath()), graveler.ProtoFromRepositoryMetadata(metadata))
+		repo := &graveler.RepositoryRecord{RepositoryID: repositoryID, Repository: &repository}
+		err := kv.SetMsg(ctx, m.kvStore, graveler.RepoPartition(repo), []byte(graveler.RepoMetadataPath()), graveler.ProtoFromRepositoryMetadata(metadata))
 		if err != nil {
 			return nil, err
 		}
 	}
-	_, err = m.createBareRepository(ctx, repositoryID, repository)
-	if err != nil {
-		return nil, err
-	}
-	return repo, nil
+	return m.createBareRepository(ctx, repositoryID, repository)
 }
 
 func (m *Manager) CreateBareRepository(ctx context.Context, repositoryID graveler.RepositoryID, repository graveler.Repository) (*graveler.RepositoryRecord, error) {

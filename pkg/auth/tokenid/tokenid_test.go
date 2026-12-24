@@ -308,3 +308,23 @@ func TestResolve_ConsumerOfSharedDatasets(t *testing.T) {
 		id.consumerGroups(jwt.MapClaims{"groups": []any{"kubeproject:orbits:admin", "kubeorg:acme:kubeproject:orbits:dev", "kubeproject:orbits"}}),
 		"the machine user's short claim; a claim without a role does not count")
 }
+
+// PRD novelcore/kaos#2777 D-12: an account's platform username is its name here, without the suffix
+// the platform adds to a login that is not an email. Users not made from a token have none.
+func TestLoginName(t *testing.T) {
+	is := newIssuer(t)
+	id, _ := newIdentity(t, is)
+	for email, want := range map[string]string{
+		"alice@acme.com":                    "alice@acme.com",
+		"acme-bob@svc.kubecore":             "acme-bob",
+		"vision-mlflow-svc-12@svc.kubecore": "vision-mlflow-svc-12",
+		"@svc.kubecore":                     "",
+	} {
+		user, err := id.Resolve(t.Context(), is.token(t, func(c jwt.MapClaims) { c["email"] = email }))
+		require.NoError(t, err)
+		require.Equal(t, want, LoginName(user), email)
+	}
+	require.Empty(t, LoginName(&model.User{Username: "kaos-app-yolo"}))
+	require.Empty(t, LoginName(&model.User{Username: "admin", Source: "internal"}))
+	require.Empty(t, LoginName(nil))
+}

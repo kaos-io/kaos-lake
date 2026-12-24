@@ -76,6 +76,25 @@ func New(cfg config.KAOSTokenIdentity, svc auth.Service) (*Identity, error) {
 // app (kaos-app-*), not a peer (kaos-peer-*), not the admin.
 const UserSource = "zitadel"
 
+// loginDomain is what the platform adds to a login name that is not an email to make a token's email
+// claim: <login>@svc.kubecore (kubecore-operator, the organisation's addGroupsClaim action).
+const loginDomain = "@svc.kubecore"
+
+// LoginName returns the platform username of the account user was made from (sync): the user's name
+// here, the token's email claim, without the suffix the platform added. The token's
+// preferred_username is not kept. Empty when user was not made from an identity-provider token (an
+// app, a peer, the admin).
+func LoginName(user *model.User) string {
+	if user == nil || user.Source != UserSource {
+		return ""
+	}
+	name := user.Username
+	if at := len(name) - len(loginDomain); at >= 0 && strings.EqualFold(name[at:], loginDomain) {
+		return name[:at]
+	}
+	return name
+}
+
 // Owns reports whether token claims to come from this issuer. It does not verify anything.
 func (id *Identity) Owns(token string) bool {
 	claims := jwt.MapClaims{}
