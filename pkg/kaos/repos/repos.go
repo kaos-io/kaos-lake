@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/treeverse/lakefs/pkg/catalog"
 	"github.com/treeverse/lakefs/pkg/graveler"
@@ -49,11 +51,22 @@ const (
 	// KeySharedWith lists the projects that may read a dataset, comma-separated (D-09). Only the
 	// owning project's admins set it: the API asks for the delete-repository right.
 	KeySharedWith = "kaos.shared_with"
+	// KeyOwner is who answers for a dataset: at first the person who created it (CreatorLabels),
+	// then whoever the project's developers name (PRD novelcore/kaos#2777 F-23, D-12).
+	KeyOwner = "kaos.owner"
+	// KeyCreatedBy is the email of the person who created a dataset. Set by the platform only, at
+	// creation, and never changed (D-12).
+	KeyCreatedBy = "kaos.created_by"
+	// KeyTags is a comma-separated list of short words people set on a dataset (D-12).
+	KeyTags = "kaos.tags"
 
 	KindDataset = "dataset"
 	KindOutputs = "outputs"
 
 	defaultBranch = "main"
+
+	maxOwner = 254 // characters
+	maxTags  = 20
 )
 
 var ErrInvalid = errors.New("invalid repository label")
@@ -63,7 +76,7 @@ var ErrInvalid = errors.New("invalid repository label")
 var ErrNotAdopted = errors.New("dataset not adopted")
 
 // platformKeys are written by kaos-lake only: which repositories the platform declared.
-var platformKeys = []string{KeyApp, KeyDefault, KeyOrphaned, KeyLocation, KeyProducer, KeyGrant}
+var platformKeys = []string{KeyApp, KeyDefault, KeyOrphaned, KeyLocation, KeyProducer, KeyGrant, KeyCreatedBy}
 
 // platformKey reports whether label key k is written by kaos-lake only.
 func platformKey(k string) bool {
@@ -80,6 +93,50 @@ func ValidProject(name string) bool {
 
 // SharedWith parses kaos.shared_with into project names; empty items are dropped.
 func SharedWith(value string) []string {
+	return commaList(value)
+}
+
+// tag is one word in kaos.tags.
+var tag = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$`)
+
+// validateOwner checks the form of a kaos.owner value.
+func validateOwner(owner string) error {
+	if n := utf8.RuneCountInString(owner); n == 0 || n > maxOwner {
+		return fmt.Errorf("%w: %s has 1 to %d characters; this one has %d", ErrInvalid, KeyOwner, maxOwner, n)
+	}
+	if strings.ContainsFunc(owner, func(r rune) bool { return r == ',' || unicode.IsControl(r) }) {
+		return fmt.Errorf("%w: %s is one person or team, without commas or control characters", ErrInvalid, KeyOwner)
+	}
+	return nil
+}
+
+// validateTags checks the form of a kaos.tags value.
+func validateTags(value string) error {
+	tags := commaList(value)
+	for _, t := range tags {
+		if !tag.MatchString(t) {
+			return fmt.Errorf("%w: %s: %q is not a tag; a tag is 1 to 32 lowercase letters, digits or hyphens, with no hyphen at either end",
+				ErrInvalid, KeyTags, t)
+		}
+	}
+	if len(tags) > maxTags {
+		return fmt.Errorf("%w: %s has at most %d tags; this list has %d", ErrInvalid, KeyTags, maxTags, len(tags))
+	}
+	return nil
+}
+
+// CreatorLabels are the labels of repository name when the person with this email creates it: its
+// owner and its creator (PRD novelcore/kaos#2777 D-12). None when name is not a dataset's, or when
+// email is empty (no person, or the email is not known) or has no valid form: nothing is guessed.
+func CreatorLabels(name, email string) map[string]string {
+	if !ValidName(name, DatasetPrefix) || validateOwner(email) != nil {
+		return nil
+	}
+	return map[string]string{KeyOwner: email, KeyCreatedBy: email}
+}
+
+// commaList splits a comma-separated value; empty and repeated items are dropped.
+func commaList(value string) []string {
 	var out []string
 	for _, p := range strings.Split(value, ",") {
 		if p = strings.TrimSpace(p); p != "" && !slices.Contains(out, p) {
@@ -115,6 +172,16 @@ func ValidateMetadata(name string, md map[string]string) error {
 			if !projectName.MatchString(p) {
 				return fmt.Errorf("%w: %s: %q is not a project name", ErrInvalid, KeySharedWith, p)
 			}
+		}
+	}
+	if v, ok := md[KeyOwner]; ok {
+		if err := validateOwner(v); err != nil {
+			return err
+		}
+	}
+	if v, ok := md[KeyTags]; ok {
+		if err := validateTags(v); err != nil {
+			return err
 		}
 	}
 	kind, ok := md[KeyKind]

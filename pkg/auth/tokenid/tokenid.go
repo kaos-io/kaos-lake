@@ -76,6 +76,23 @@ func New(cfg config.KAOSTokenIdentity, svc auth.Service) (*Identity, error) {
 // app (kaos-app-*), not a peer (kaos-peer-*), not the admin.
 const UserSource = "zitadel"
 
+// loginDomain ends the email claim the platform makes up for an account whose token has no email:
+// <login>@svc.kubecore (kubecore-operator, the organisation's addGroupsClaim action). The project's
+// machine users have it, and so do people whose login name is not an email, when they call with an
+// access token.
+const loginDomain = "@svc.kubecore"
+
+// PersonEmail returns the email of the person user is, from the token that made it (sync). Empty
+// when user is no person signed in through the identity provider (an app, a peer, the admin, a
+// machine user) or when the token did not carry the person's email.
+func PersonEmail(user *model.User) string {
+	if user == nil || user.Source != UserSource || user.Email == nil ||
+		strings.HasSuffix(strings.ToLower(*user.Email), loginDomain) {
+		return ""
+	}
+	return *user.Email
+}
+
 // Owns reports whether token claims to come from this issuer. It does not verify anything.
 func (id *Identity) Owns(token string) bool {
 	claims := jwt.MapClaims{}

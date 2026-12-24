@@ -308,3 +308,23 @@ func TestResolve_ConsumerOfSharedDatasets(t *testing.T) {
 		id.consumerGroups(jwt.MapClaims{"groups": []any{"kubeproject:orbits:admin", "kubeorg:acme:kubeproject:orbits:dev", "kubeproject:orbits"}}),
 		"the machine user's short claim; a claim without a role does not count")
 }
+
+// PRD novelcore/kaos#2777 D-12: a person's email is the one their token carries. The address the
+// platform makes up for an account without one, and users not made from a token, give none.
+func TestPersonEmail(t *testing.T) {
+	is := newIssuer(t)
+	id, _ := newIdentity(t, is)
+	for email, want := range map[string]string{
+		"alice@acme.com":                    "alice@acme.com",
+		"acme-bob@svc.kubecore":             "",
+		"vision-mlflow-svc-12@svc.kubecore": "",
+	} {
+		user, err := id.Resolve(t.Context(), is.token(t, func(c jwt.MapClaims) { c["email"] = email }))
+		require.NoError(t, err)
+		require.Equal(t, want, PersonEmail(user), email)
+	}
+	email := "app@acme.com"
+	require.Empty(t, PersonEmail(&model.User{Username: "kaos-app-yolo", Email: &email}))
+	require.Empty(t, PersonEmail(&model.User{Username: "x", Source: UserSource}))
+	require.Empty(t, PersonEmail(nil))
+}

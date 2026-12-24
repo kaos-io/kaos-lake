@@ -32,6 +32,7 @@ import (
 	"github.com/treeverse/lakefs/pkg/auth"
 	"github.com/treeverse/lakefs/pkg/auth/model"
 	"github.com/treeverse/lakefs/pkg/auth/setup"
+	"github.com/treeverse/lakefs/pkg/auth/tokenid"
 	"github.com/treeverse/lakefs/pkg/authentication"
 	"github.com/treeverse/lakefs/pkg/block"
 	"github.com/treeverse/lakefs/pkg/catalog"
@@ -2327,6 +2328,11 @@ func (c *Controller) CreateRepository(w http.ResponseWriter, r *http.Request, bo
 		defaultBranch = "main"
 	}
 
+	// Modified by KAOS: a dataset a person creates carries its owner and creator (PRD
+	// novelcore/kaos#2777 D-12); empty for anything else.
+	caller, _ := auth.GetUser(ctx)
+	creatorLabels := repos.CreatorLabels(body.Name, tokenid.PersonEmail(caller))
+
 	// create a bare repository is plumbing request, we don't need to check for the storage namespace
 	createBareRepo := swag.BoolValue(params.Bare)
 	if createBareRepo {
@@ -2335,6 +2341,10 @@ func (c *Controller) CreateRepository(w http.ResponseWriter, r *http.Request, bo
 		repo, err := c.Catalog.CreateBareRepository(ctx, body.Name, storageID, storageNamespace, defaultBranch, swag.BoolValue(body.ReadOnly))
 		if c.handleAPIError(ctx, w, r, err) {
 			return
+		}
+		// Modified by KAOS: the repository exists by now, so a failure here does not fail the call.
+		if err := c.Catalog.UpdateRepositoryMetadata(ctx, body.Name, creatorLabels); err != nil {
+			c.Logger.WithContext(ctx).WithError(err).WithField("repository", body.Name).Error("Owner and creator not labelled")
 		}
 		response := apigen.Repository{
 			CreationDate:     repo.CreationDate.Unix(),
@@ -2378,7 +2388,8 @@ func (c *Controller) CreateRepository(w http.ResponseWriter, r *http.Request, bo
 		}
 	}
 
-	newRepo, err := c.Catalog.CreateRepository(ctx, body.Name, storageID, storageNamespace, defaultBranch, swag.BoolValue(body.ReadOnly))
+	// Modified by KAOS: created with its labels, so it never exists without them.
+	newRepo, err := c.Catalog.CreateRepositoryWithMetadata(ctx, body.Name, storageID, storageNamespace, defaultBranch, swag.BoolValue(body.ReadOnly), creatorLabels)
 	if err != nil {
 		c.handleAPIError(ctx, w, r, fmt.Errorf("error creating repository: %w", err))
 		return
