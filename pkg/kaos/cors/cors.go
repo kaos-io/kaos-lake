@@ -3,7 +3,7 @@
 // Package cors lets the KAOS console use this lakeFS from the browser. It allows cross-origin
 // calls from an exact list of origins, with a bearer token only: it never sends
 // Access-Control-Allow-Credentials, so the lakeFS session cookie is never usable from another
-// origin. Reads (GET) are allowed on the whole API; the only writes are the two the console's
+// origin. Reads (GET) are allowed on the whole API and on the few paths named to Middleware; the only writes are the two the console's
 // dataset page makes (PRD novelcore/kaos#1283 F-11): a repository's labels (POST, DELETE
 // .../metadata) and releasing a version (POST .../tags). lakeFS's own authorization still decides
 // whether the person may make them.
@@ -12,6 +12,7 @@ package cors
 import (
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -50,7 +51,10 @@ var origin = regexp.MustCompile(`^https?://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9]
 // Middleware returns the CORS middleware for requests whose path starts with pathPrefix, for the
 // exact origins listed. Entries that are not a plain origin (a "*", a path) match nothing. With no
 // valid origin it returns next unchanged.
-func Middleware(origins []string, pathPrefix string) func(http.Handler) http.Handler {
+//
+// readPaths are further paths, outside pathPrefix, that may be read: each matched exactly, GET
+// only (PRD novelcore/kaos#2777 F-25).
+func Middleware(origins []string, pathPrefix string, readPaths ...string) func(http.Handler) http.Handler {
 	allowed := map[string]bool{}
 	for _, o := range origins {
 		if o = strings.TrimSpace(o); origin.MatchString(o) {
@@ -63,7 +67,7 @@ func Middleware(origins []string, pathPrefix string) func(http.Handler) http.Han
 		}
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			o := r.Header.Get("Origin")
-			if o == "" || !allowed[o] || !strings.HasPrefix(r.URL.Path, pathPrefix) {
+			if o == "" || !allowed[o] || (!strings.HasPrefix(r.URL.Path, pathPrefix) && !slices.Contains(readPaths, r.URL.Path)) {
 				next.ServeHTTP(w, r)
 				return
 			}

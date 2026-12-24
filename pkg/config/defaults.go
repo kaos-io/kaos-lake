@@ -148,6 +148,10 @@ func setBaseDefaults(cfgType string) {
 	viper.SetDefault("kaos.repositories.run_branch_ttl", 168*time.Hour)
 	viper.SetDefault("kaos.repositories.keep_days", 30)
 	viper.SetDefault("kaos.repositories.retention_interval", time.Hour)
+	// Modified by KAOS: what the bucket holds per repository is measured hourly (PRD
+	// novelcore/kaos#2777 F-26).
+	viper.SetDefault("kaos.storage.interval", time.Hour)
+	viper.SetDefault("kaos.storage.max_objects", 2_000_000)
 	viper.SetDefault("security.check_latest_version_cache", time.Hour)
 
 	viper.SetDefault("ui.enabled", true)

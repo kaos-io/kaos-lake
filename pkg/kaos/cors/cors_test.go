@@ -131,3 +131,35 @@ func TestConsoleWrites(t *testing.T) {
 	// a write from another origin gets no grant
 	noCORS(t, serve([]string{console}, http.MethodPost, "/api/v1/repositories/dataset-coco/metadata", "https://evil.example", nil))
 }
+
+// PRD novelcore/kaos#2777 F-25: the console reads a few routes outside the API, named exactly.
+func TestExactReadPaths(t *testing.T) {
+	paths := []string{"/kaos/v1/meluxina", "/kaos/v1/ui", "/kaos/v1/storage"}
+	call := func(method, path, origin string, hdr map[string]string) *httptest.ResponseRecorder {
+		next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTeapot) })
+		r := httptest.NewRequest(method, path, nil)
+		r.Header.Set("Origin", origin)
+		for k, v := range hdr {
+			r.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		cors.Middleware([]string{console}, "/api/v1/", paths...)(next).ServeHTTP(rec, r)
+		return rec
+	}
+	preflight := func(path, m string) *httptest.ResponseRecorder {
+		return call(http.MethodOptions, path, console, map[string]string{"Access-Control-Request-Method": m})
+	}
+	for _, p := range paths {
+		require.Equal(t, console, call(http.MethodGet, p, console, nil).Header().Get("Access-Control-Allow-Origin"), p)
+		pre := preflight(p, "GET")
+		require.Equal(t, http.StatusNoContent, pre.Code, p)
+		require.Equal(t, "GET, OPTIONS", pre.Header().Get("Access-Control-Allow-Methods"), p)
+		require.Equal(t, http.StatusForbidden, preflight(p, "POST").Code, p)
+		require.Empty(t, call(http.MethodPost, p, console, nil).Header().Get("Access-Control-Allow-Origin"), p)
+		noCORS(t, call(http.MethodGet, p, "https://evil.example", nil))
+	}
+	for _, p := range []string{"/kaos/v1/meluxina/snapshot", "/kaos/v1/meluxina/", "/kaos/v1/credentials", "/kaos/v1/storage/x", "/kaos/v1/catalog", "/kaos/v1/"} {
+		noCORS(t, call(http.MethodGet, p, console, nil))
+		noCORS(t, preflight(p, "POST"))
+	}
+}
