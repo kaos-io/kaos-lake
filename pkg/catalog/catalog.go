@@ -558,6 +558,7 @@ func (c *Catalog) CreateRepository(ctx context.Context, repository string, stora
 // novelcore/kaos#1911 CON-02, CON-03).
 type metadataStore interface {
 	CreateRepositoryWithMetadata(ctx context.Context, repositoryID graveler.RepositoryID, storageID graveler.StorageID, storageNamespace graveler.StorageNamespace, branchID graveler.BranchID, readOnly bool, metadata graveler.RepositoryMetadata) (*graveler.RepositoryRecord, error)
+	CreateBareRepositoryWithMetadata(ctx context.Context, repositoryID graveler.RepositoryID, storageID graveler.StorageID, storageNamespace graveler.StorageNamespace, defaultBranchID graveler.BranchID, readOnly bool, metadata graveler.RepositoryMetadata) (*graveler.RepositoryRecord, error)
 	IsBranchBlocked(ctx context.Context, repository *graveler.RepositoryRecord, branchID graveler.BranchID, action graveler.BranchProtectionBlockedAction) (bool, error)
 	DiscardUncommitted(ctx context.Context, repository *graveler.RepositoryRecord, branchID graveler.BranchID, opts ...graveler.SetOptionsFunc) error
 }
@@ -648,6 +649,35 @@ func (c *Catalog) CreateBareRepository(ctx context.Context, repository string, s
 		ReadOnly:         readOnly,
 	}
 	return catalogRepo, nil
+}
+
+// CreateBareRepositoryWithMetadata is CreateBareRepository for a repository that carries metadata
+// from the moment it exists. Modified by KAOS (PRD novelcore/kaos#2777 D-12).
+func (c *Catalog) CreateBareRepositoryWithMetadata(ctx context.Context, repository string, storageID string, storageNamespace string, defaultBranchID string, readOnly bool, metadata map[string]string) (*Repository, error) {
+	repositoryID := graveler.RepositoryID(repository)
+	storageNS := graveler.StorageNamespace(storageNamespace)
+	if err := validator.Validate([]validator.ValidateArg{
+		{Name: "name", Value: repositoryID, Fn: graveler.ValidateRepositoryID},
+		{Name: "storageNamespace", Value: storageNS, Fn: graveler.ValidateStorageNamespace},
+	}); err != nil {
+		return nil, err
+	}
+	store, ok := c.Store.(metadataStore)
+	if !ok {
+		return nil, fmt.Errorf("create bare repository with metadata: %w", graveler.ErrInvalid)
+	}
+	repo, err := store.CreateBareRepositoryWithMetadata(ctx, repositoryID, graveler.StorageID(storageID), storageNS, graveler.BranchID(defaultBranchID), readOnly, metadata)
+	if err != nil {
+		return nil, err
+	}
+	return &Repository{
+		Name:             repository,
+		StorageID:        storageID,
+		StorageNamespace: storageNamespace,
+		DefaultBranch:    defaultBranchID,
+		CreationDate:     repo.CreationDate,
+		ReadOnly:         readOnly,
+	}, nil
 }
 
 func (c *Catalog) getRepository(ctx context.Context, repository string) (*graveler.RepositoryRecord, error) {

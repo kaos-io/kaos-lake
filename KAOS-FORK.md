@@ -108,6 +108,10 @@ To release, open a pull request that bumps `kaos/VERSION`.
   creator is written for what the platform declares, for an app or a machine user, or when the
   token's email claim is the platform's made-up `<login>@svc.kubecore`: an access token (kaosctl) of a
   person whose login name is not an email has that one. Datasets made before are not labelled.
+  The labels are written before the repository's record, bare creation included
+  (`CreateBareRepositoryWithMetadata` in `pkg/catalog`, `pkg/graveler`, `pkg/graveler/ref`), so a
+  creation either has them or fails. A dataset left without an owner for lack of an email is logged at
+  info with the repository and the user.
 - **Dataset layouts** (PRD novelcore/kaos#1283 F-04/F-05). A layout is a declarative spec
   (`layout.yaml`, schema `pkg/kaos/templates/shared/layout.schema.json`): name, title, description,
   version, parameters, a starter skeleton with `{{placeholders}}`, validation rules (required and

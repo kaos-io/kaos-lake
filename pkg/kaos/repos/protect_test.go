@@ -457,6 +457,40 @@ func TestCreateRepositoryWithMetadata_LabelsComeFirst(t *testing.T) {
 	require.Equal(t, "hera", md[repos.KeyProducer])
 }
 
+// PRD novelcore/kaos#2777 D-12: a bare repository is never seen without its labels either, and one
+// whose labels cannot be written is not created: they are not lost behind a success.
+func TestCreateBareRepositoryWithMetadata_LabelsComeFirst(t *testing.T) {
+	ctx := t.Context()
+	labels := repos.CreatorLabels("dataset-bare", "alice@acme.com")
+	store := &recordWrites{Store: kvtest.GetStore(context.WithoutCancel(ctx), t), repo: "dataset-bare"}
+	c := realCatalogOn(t, store)
+	looked := false
+	store.seen = func() {
+		looked = true
+		md, err := c.GetRepositoryMetadata(ctx, "dataset-bare")
+		require.NoError(t, err)
+		require.Equal(t, graveler.RepositoryMetadata(labels), md)
+	}
+	_, err := c.CreateBareRepositoryWithMetadata(ctx, "dataset-bare", "", "mem://dataset-bare", "main", true, labels)
+	require.NoError(t, err)
+	require.True(t, looked)
+	_, err = c.GetBranchReference(ctx, "dataset-bare", "main")
+	require.ErrorIs(t, err, graveler.ErrNotFound, "bare: no branch")
+
+	c = realCatalogOn(t, failingSets{store.Store})
+	_, err = c.CreateBareRepositoryWithMetadata(ctx, "dataset-other", "", "mem://dataset-other", "main", false, labels)
+	require.ErrorContains(t, err, "store down")
+	_, err = c.GetRepository(ctx, "dataset-other")
+	require.ErrorIs(t, err, graveler.ErrNotFound)
+}
+
+// failingSets is a key-value store whose unconditional writes, a new repository's labels, fail.
+type failingSets struct{ kv.Store }
+
+func (failingSets) Set(context.Context, []byte, []byte, []byte) error {
+	return errors.New("store down")
+}
+
 // PRD novelcore/kaos#1911 CON-03: uncommitted objects on main of a produced dataset (an admin took
 // the protection off, the app uploaded, the protection came back) can be neither committed nor
 // reset by anyone, and block every promotion. The reconcile discards them, and nothing else:

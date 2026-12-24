@@ -2338,14 +2338,12 @@ func (c *Controller) CreateRepository(w http.ResponseWriter, r *http.Request, bo
 	if createBareRepo {
 		// create a bare repository. This is useful in conjunction with refs-restore to create a copy
 		// of another repository by e.g. copying the _lakefs/ directory and restoring its refs
-		repo, err := c.Catalog.CreateBareRepository(ctx, body.Name, storageID, storageNamespace, defaultBranch, swag.BoolValue(body.ReadOnly))
+		// Modified by KAOS: created with its labels, so it never exists without them.
+		repo, err := c.Catalog.CreateBareRepositoryWithMetadata(ctx, body.Name, storageID, storageNamespace, defaultBranch, swag.BoolValue(body.ReadOnly), creatorLabels)
 		if c.handleAPIError(ctx, w, r, err) {
 			return
 		}
-		// Modified by KAOS: the repository exists by now, so a failure here does not fail the call.
-		if err := c.Catalog.UpdateRepositoryMetadata(ctx, body.Name, creatorLabels); err != nil {
-			c.Logger.WithContext(ctx).WithError(err).WithField("repository", body.Name).Error("Owner and creator not labelled")
-		}
+		c.logNoOwner(ctx, body.Name, caller) // Modified by KAOS
 		response := apigen.Repository{
 			CreationDate:     repo.CreationDate.Unix(),
 			DefaultBranch:    repo.DefaultBranch,
@@ -2395,6 +2393,8 @@ func (c *Controller) CreateRepository(w http.ResponseWriter, r *http.Request, bo
 		return
 	}
 
+	c.logNoOwner(ctx, body.Name, caller) // Modified by KAOS
+
 	if sampleData {
 		// add sample data, hooks, etc.
 		user, err := auth.GetUser(ctx)
@@ -2425,6 +2425,17 @@ func (c *Controller) CreateRepository(w http.ResponseWriter, r *http.Request, bo
 		ReadOnly:         swag.Bool(newRepo.ReadOnly),
 	}
 	writeResponse(w, r, http.StatusCreated, response)
+}
+
+// logNoOwner says that a dataset someone signed in through the identity provider just created has no
+// owner, because their token did not carry their email. Modified by KAOS (PRD novelcore/kaos#2777 D-12).
+func (c *Controller) logNoOwner(ctx context.Context, repository string, caller *model.User) {
+	if caller == nil || caller.Source != tokenid.UserSource || tokenid.PersonEmail(caller) != "" ||
+		!repos.ValidName(repository, repos.DatasetPrefix) {
+		return
+	}
+	c.Logger.WithContext(ctx).WithFields(logging.Fields{"repository": repository, "user": caller.Username}).
+		Info("No owner recorded for the new dataset: the caller's token does not carry a person's email")
 }
 
 func (c *Controller) validateStorageNamespace(storageID, storageNamespace string) error {

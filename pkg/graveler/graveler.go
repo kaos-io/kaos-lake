@@ -1287,6 +1287,7 @@ func (g *Graveler) CreateRepository(ctx context.Context, repositoryID Repository
 // Modified by KAOS (PRD novelcore/kaos#1911 CON-02).
 type MetadataRepositoryCreator interface {
 	CreateRepositoryWithMetadata(ctx context.Context, repositoryID RepositoryID, repository Repository, metadata RepositoryMetadata) (*RepositoryRecord, error)
+	CreateBareRepositoryWithMetadata(ctx context.Context, repositoryID RepositoryID, repository Repository, metadata RepositoryMetadata) (*RepositoryRecord, error)
 }
 
 // CreateRepositoryWithMetadata is CreateRepository for a repository that carries metadata from
@@ -1301,6 +1302,20 @@ func (g *Graveler) CreateRepositoryWithMetadata(ctx context.Context, repositoryI
 		return nil, err
 	}
 	return creator.CreateRepositoryWithMetadata(ctx, repositoryID, NewRepository(storageID, storageNamespace, branchID, readOnly), metadata)
+}
+
+// CreateBareRepositoryWithMetadata is CreateBareRepository for a repository that carries metadata
+// from the moment it exists. Modified by KAOS (PRD novelcore/kaos#2777 D-12).
+func (g *Graveler) CreateBareRepositoryWithMetadata(ctx context.Context, repositoryID RepositoryID, storageID StorageID, storageNamespace StorageNamespace, defaultBranchID BranchID, readOnly bool, metadata RepositoryMetadata) (*RepositoryRecord, error) {
+	creator, ok := g.RefManager.(MetadataRepositoryCreator)
+	if !ok {
+		return nil, fmt.Errorf("create bare repository with metadata: %w", ErrInvalid)
+	}
+	_, err := g.RefManager.GetRepository(ctx, repositoryID)
+	if err != nil && !errors.Is(err, ErrRepositoryNotFound) {
+		return nil, err
+	}
+	return creator.CreateBareRepositoryWithMetadata(ctx, repositoryID, NewRepository(storageID, storageNamespace, defaultBranchID, readOnly), metadata)
 }
 
 // IsBranchBlocked reports whether action is blocked on branchID as the write paths see it: through

@@ -102,6 +102,17 @@ func createDefaultAdminUser(t testing.TB, clt apigen.ClientWithResponsesInterfac
 
 func setupHandler(t testing.TB) (http.Handler, *dependencies) {
 	t.Helper()
+	return setupHandlerWith(t, func(kvStore kv.Store) auth.Service {
+		return auth.NewBasicAuthService(kvStore, crypt.NewSecretStore([]byte("some secret")), authparams.ServiceCache{
+			Enabled: false,
+		}, logging.FromContext(t.Context()))
+	}, logging.FromContext(t.Context()))
+}
+
+// setupHandlerWith is setupHandler with the auth service and the server's logger of the caller's
+// choice. Modified by KAOS (PRD novelcore/kaos#2777 F-23).
+func setupHandlerWith(t testing.TB, newAuthService func(kv.Store) auth.Service, logger logging.Logger) (http.Handler, *dependencies) {
+	t.Helper()
 	ctx := t.Context()
 
 	if viper.Get(config.BlockstoreTypeKey) == nil {
@@ -122,9 +133,7 @@ func setupHandler(t testing.TB) (http.Handler, *dependencies) {
 	kvStore := kvtest.GetStore(ctx, t)
 	actionsStore := actions.NewActionsKVStore(kvStore)
 	idGen := &actions.DecreasingIDGenerator{}
-	authService := auth.NewBasicAuthService(kvStore, crypt.NewSecretStore([]byte("some secret")), authparams.ServiceCache{
-		Enabled: false,
-	}, logging.FromContext(ctx))
+	authService := newAuthService(kvStore)
 	meta := auth.NewKVMetadataManager("serve_test", baseCfg.Installation.FixedID, baseCfg.Database.Type, kvStore)
 
 	// Use context.WithoutCancel to prevent test timeout from cancelling catalog's background goroutines
@@ -168,7 +177,6 @@ func setupHandler(t testing.TB) (http.Handler, *dependencies) {
 	auditChecker := version.NewDefaultAuditChecker(baseCfg.Security.AuditCheckURL, "", nil)
 
 	authenticationService := authentication.NewDummyService()
-	logger := logging.FromContext(ctx)
 	handler := api.Serve(
 		cfg,
 		c,
