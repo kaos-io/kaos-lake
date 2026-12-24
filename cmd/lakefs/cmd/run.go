@@ -36,6 +36,7 @@ import (
 	"github.com/treeverse/lakefs/pkg/gateway/sig"
 	"github.com/treeverse/lakefs/pkg/graveler/ref"
 	"github.com/treeverse/lakefs/pkg/httputil"
+	"github.com/treeverse/lakefs/pkg/kaos/datacatalog"
 	"github.com/treeverse/lakefs/pkg/kaos/datasetevents"
 	"github.com/treeverse/lakefs/pkg/kaos/meluxina"
 	"github.com/treeverse/lakefs/pkg/kaos/repos"
@@ -243,6 +244,10 @@ var runCmd = &cobra.Command{
 		// Modified by KAOS: keep the latest MeluXina staging snapshot across restarts (PRD
 		// novelcore/kaos#1283 F-10).
 		meluxina.Configure(kvStore)
+
+		// Modified by KAOS: a dataset version whose commit records no size gets one, computed once
+		// in the background and kept in the key-value store (PRD novelcore/kaos#3183 F-16).
+		datacatalog.ConfigureSizes(kvStore, c)
 
 		// Modified by KAOS: read the datasets sibling projects share with this one (PRD
 		// novelcore/kaos#1283 F-12).
