@@ -46,6 +46,9 @@ type Version struct {
 	// Bytes and Files are the version's size (see size); both nil when unknown.
 	Bytes *int64 `json:"bytes,omitempty"`
 	Files *int64 `json:"files,omitempty"`
+	// SizeState says why: SizeKnown, SizeCalculating or SizeUnknown (see Sizes); empty when the
+	// catalog is listed without Sizes.
+	SizeState string `json:"sizeState,omitempty"`
 }
 
 // Dataset is one dataset of the catalog.
@@ -62,6 +65,8 @@ type Dataset struct {
 	// LatestBytes and LatestFiles are the size at Latest; both nil when unknown.
 	LatestBytes *int64 `json:"latestBytes,omitempty"`
 	LatestFiles *int64 `json:"latestFiles,omitempty"`
+	// LatestSizeState is the SizeState of the size at Latest.
+	LatestSizeState string `json:"latestSizeState,omitempty"`
 }
 
 // List returns the datasets (dataset-* repositories labelled a dataset) with their versions.
@@ -103,6 +108,7 @@ func list(ctx context.Context, c Catalog, keep func(graveler.RepositoryMetadata)
 			break
 		}
 	}
+	sizes := sizesOf(c)
 	// One slot per repository, so the order does not depend on which read finishes first.
 	found := make([]*Dataset, len(all))
 	g, gctx := errgroup.WithContext(ctx)
@@ -123,11 +129,11 @@ func list(ctx context.Context, c Catalog, keep func(graveler.RepositoryMetadata)
 			}
 			for i := range d.Versions {
 				v := &d.Versions[i]
-				v.Bytes, v.Files = size(gctx, c, r.Name, v.Commit)
+				v.Bytes, v.Files, v.SizeState = sizes.of(gctx, c, r.Name, v.Commit)
 			}
 			if head, err := c.GetBranchReference(gctx, r.Name, r.DefaultBranch); err == nil {
 				d.Latest = head
-				d.LatestBytes, d.LatestFiles = size(gctx, c, r.Name, head)
+				d.LatestBytes, d.LatestFiles, d.LatestSizeState = sizes.of(gctx, c, r.Name, head)
 			}
 			found[i] = d
 			return nil
@@ -148,24 +154,26 @@ func list(ctx context.Context, c Catalog, keep func(graveler.RepositoryMetadata)
 // size returns commit's totals, without reading any object: the ones it records, else, for a merge
 // whose tree is exactly its source's, the source's. A release tags main's head, usually the merge of
 // an upload's pull request, which records none (PRD novelcore/kaos#3183 F-01). It returns nils when
-// the size is not known: a size is never worth failing the catalog for.
-func size(ctx context.Context, c Catalog, repo, commit string) (*int64, *int64) {
+// the size is not known: a size is never worth failing the catalog for. read reports whether commit
+// itself could be read.
+func size(ctx context.Context, c Catalog, repo, commit string) (bytes, files *int64, read bool) {
 	log := readCommit(ctx, c, repo, commit)
 	if log == nil {
-		return nil, nil
+		return nil, nil, false
 	}
 	if b, f := totals(log.Metadata); b != nil {
-		return b, f
+		return b, f, true
 	}
 	if len(log.Parents) != 2 {
-		return nil, nil
+		return nil, nil, true
 	}
 	// The second parent is the merge's source, the first its destination. One step only.
 	src := readCommit(ctx, c, repo, log.Parents[1])
 	if src == nil || src.MetaRangeID != log.MetaRangeID {
-		return nil, nil
+		return nil, nil, true
 	}
-	return totals(src.Metadata)
+	b, f := totals(src.Metadata)
+	return b, f, true
 }
 
 // readCommit returns commit, or nil when it cannot be read.

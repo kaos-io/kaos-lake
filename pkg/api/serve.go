@@ -134,7 +134,9 @@ func Serve(
 		r.Post("/kaos/v1/credentials", wl.Exchange)
 		cat := cfg.GetBaseConfig().KAOS.Catalog
 		if ns := cat.Namespaces; datacatalog.Served(ns, cat.Workloads) {
-			h := datacatalog.Handler{Catalog: catalog, Verify: wl.Namespace, Namespaces: ns,
+			// Modified by KAOS: sizes no commit records are computed once and kept (PRD
+			// novelcore/kaos#3183 F-16); nothing changes when none is configured.
+			h := datacatalog.Handler{Catalog: datacatalog.WithSizes(catalog, datacatalog.ActiveSizes()), Verify: wl.Namespace, Namespaces: ns,
 				Cache: datacatalog.NewCache(datacatalog.CacheTTL)}
 			// Modified by KAOS: the pool's read API, one service account bound to this project's
 			// audience, reads the catalog and nothing else (PRD novelcore/kaos#1533).
@@ -184,7 +186,7 @@ func Serve(
 	})
 	if tokenid.Active() != nil {
 		r.With(sharingMW).Method(http.MethodGet, sharing.SharedPath, sharing.SharedHandler{
-			Catalog: catalog, Groups: authService, Owner: cfg.GetBaseConfig().KAOS.TokenIdentity.Project,
+			Catalog: datacatalog.WithSizes(catalog, datacatalog.ActiveSizes()), Groups: authService, Owner: cfg.GetBaseConfig().KAOS.TokenIdentity.Project,
 		})
 	}
 	// Modified by KAOS: an app reads a dataset another project shares with its own project as

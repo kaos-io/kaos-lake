@@ -154,6 +154,25 @@ To release, open a pull request that bumps `kaos/VERSION`.
   before the cache), so one key serves all. A released version, a new commit on a dataset's main
   and a changed label show within 5 s (no in-process signal covers commits, and other replicas get none);
   the peers' datasets are not in this cache, they have the aggregator's own.
+  A size no commit records is computed once, in the background, and kept (PRD novelcore/kaos#3183
+  F-16, D-11, AC-39 and AC-41; `datacatalog.Sizes`). Every version carries `sizeState`, and each
+  dataset `latestSizeState` for main's head: `known` (the size is there, recorded or computed),
+  `calculating` (no size yet, ask again) or `unknown` (no size and none on its way). The first
+  answer for a readable commit without totals says `calculating` at once and starts one listing of
+  that commit, which sums the objects' sizes and counts them and never reads an object. The result
+  is one record in lakeFS's own key-value store, partition `kaos`, key
+  `datasize/<repository>/<commit>` (JSON `bytes`, `files`, `computedAt`); a commit never changes, so
+  the record is never computed again, never goes stale and outlives the process. Limits: one
+  computation per repository and commit in a process, 2 at once (the others wait), 10 min each from
+  the moment it has its turn, 10 000 objects per listing call. A failure (listing error, time limit,
+  record not written) answers `unknown` and is remembered in memory for 30 min, then the next
+  request starts it again; each further failure of the same commit in a row doubles that wait, up
+  to 24 h, and the time limit is also checked between two listing calls; a record that cannot be read answers `unknown` and starts nothing; a
+  commit that cannot be read is `unknown` and never listed. A version whose size is recorded never
+  touches the record. A computation the process did not finish left nothing and starts again on the
+  next request; two replicas may each compute the same commit once, and write the same record.
+  Records of a deleted repository stay (a few bytes each). `/kaos/v1/shared` answers the same
+  fields, so a peer passes on the owner's state; an older owner sends none.
 - **Dataset release event** (PRD novelcore/kaos#1283 D-05). With `kaos.dataset_events.namespace` set
   (the project's CI namespace), a created or deleted version tag on a `dataset-*` repository (`vN`, or
   any other name since PRD novelcore/kaos#1911 D-03; never a kept run's `k-*`), a repository
