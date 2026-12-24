@@ -44,9 +44,15 @@ func (f *fakeCatalog) ListRepositories(_ context.Context, limit int, _, _, after
 type broken struct {
 	*mem.Adapter
 	fail map[string]bool
+	// onWalk runs once, when the next listing starts.
+	onWalk *func()
 }
 
 func (b broken) GetWalker(id string, opts block.WalkerOptions) (block.Walker, error) {
+	if hook := *b.onWalk; hook != nil {
+		*b.onWalk = nil
+		hook()
+	}
 	if b.fail[opts.StorageURI.Host+strings.TrimSuffix(opts.StorageURI.Path, "/")] {
 		return nil, errors.New("listing refused")
 	}
@@ -70,6 +76,8 @@ type fixture struct {
 	svc    *storagesize.Service
 	now    time.Time
 	new    func() *storagesize.Service
+	// interval is that of the next Service new makes.
+	interval time.Duration
 }
 
 func setup(t *testing.T, maxObjects int64) *fixture {
@@ -81,12 +89,13 @@ func setup(t *testing.T, maxObjects int64) *fixture {
 			repo("dataset-a", "mem://bucket/lakefs/dataset-a"),
 			repo("dataset-a-2", "mem://bucket/lakefs/dataset-a-2/"),
 		}},
-		blocks: broken{Adapter: a, fail: map[string]bool{}},
-		now:    t0,
+		blocks:   broken{Adapter: a, fail: map[string]bool{}, onWalk: new(func())},
+		now:      t0,
+		interval: time.Hour,
 	}
 	store := kvtest.GetStore(ctx, t)
 	f.new = func() *storagesize.Service {
-		s := storagesize.New(store, f.cat, f.blocks, storagesize.Options{Interval: time.Hour, MaxObjects: maxObjects}, logging.ContextUnavailable())
+		s := storagesize.New(store, f.cat, f.blocks, storagesize.Options{Interval: f.interval, MaxObjects: maxObjects}, logging.ContextUnavailable())
 		s.Now = func() time.Time { return f.now }
 		return s
 	}
@@ -216,4 +225,88 @@ func TestHandler(t *testing.T) {
 		"repo": "dataset-a", "bytes": 30.0, "objects": 2.0, "meta_bytes": 7.0,
 		"measured_at": "2026-12-24T10:00:00Z", "complete": true, "error": nil,
 	}}, body["repos"], "only what the caller may read")
+}
+
+func TestNestedNamespacesAreCountedOnce(t *testing.T) {
+	f := setup(t, 1000)
+	f.cat.repos = []*catalog.Repository{
+		f.cat.repos[0], f.cat.repos[1], // dataset-a and its sibling dataset-a-2
+		repo("root", "mem://bucket/lakefs/"),
+		repo("root-twin", "mem://bucket/lakefs"),
+	}
+	put(t, f.blocks.Adapter, "mem://bucket/lakefs", "data/own", 1000)
+	put(t, f.blocks.Adapter, "mem://bucket/lakefs", "_lakefs/own", 3)
+	f.pass(t, f.svc)
+	got := f.sizes(t)
+	require.Equal(t, int64(30), got["dataset-a"].Bytes)
+	require.Equal(t, int64(100), got["dataset-a-2"].Bytes)
+	require.Equal(t, int64(1000), got["root"].Bytes, "what no nested repository holds")
+	require.Equal(t, int64(3), got["root"].MetaBytes)
+	require.Zero(t, got["root-twin"].Bytes, "the same namespace is counted for one of the two")
+}
+
+func TestNamespaceThatCannotBeListed(t *testing.T) {
+	f := setup(t, 1000)
+	for _, ns := range []string{"mem://bucket/lakefs#x", "mem://bucket/lakefs?x"} {
+		f.cat.repos = []*catalog.Repository{repo("odd", "mem://bucket/lakefs/dataset-a")}
+		f.pass(t, f.svc)
+		f.now = f.now.Add(time.Hour)
+		f.cat.repos = []*catalog.Repository{repo("odd", ns)}
+		require.Equal(t, 5*time.Minute, f.pass(t, f.svc), ns)
+		require.Empty(t, f.sizes(t), "%s: the figure of another namespace is not shown", ns)
+		f.now = f.now.Add(time.Hour)
+	}
+}
+
+func TestShorterIntervalDoesNotWait(t *testing.T) {
+	f := setup(t, 1000)
+	f.pass(t, f.svc)
+	put(t, f.blocks.Adapter, "mem://bucket/lakefs/dataset-a", "data/three", 5)
+	f.now = t0.Add(time.Minute)
+	f.interval = 2 * time.Hour
+	f.pass(t, f.new())
+	require.Equal(t, int64(30), f.sizes(t)["dataset-a"].Bytes, "a longer one waits")
+	f.interval = 10 * time.Minute
+	f.pass(t, f.new())
+	require.Equal(t, int64(35), f.sizes(t)["dataset-a"].Bytes)
+}
+
+func TestEveryRepositoryFailingIsRetriedSoon(t *testing.T) {
+	f := setup(t, 1000)
+	f.blocks.fail["bucket/lakefs/dataset-a"] = true
+	f.blocks.fail["bucket/lakefs/dataset-a-2"] = true
+	require.Equal(t, 5*time.Minute, f.pass(t, f.svc))
+	f.now = t0.Add(time.Minute)
+	require.Equal(t, 4*time.Minute, f.pass(t, f.new()), "another replica waits no longer")
+	delete(f.blocks.fail, "bucket/lakefs/dataset-a")
+	f.now = t0.Add(5 * time.Minute)
+	require.Equal(t, time.Hour, f.pass(t, f.svc), "one measured: the normal interval")
+}
+
+func TestStalledReplicaDoesNotOverwrite(t *testing.T) {
+	f := setup(t, 1000)
+	other := f.new()
+	*f.blocks.onWalk = func() {
+		// The first replica stalls past its lease; the second measures, then more is written.
+		f.now = t0.Add(6 * time.Minute)
+		f.pass(t, other)
+		put(t, f.blocks.Adapter, "mem://bucket/lakefs/dataset-a", "data/late", 5)
+	}
+	require.Equal(t, 5*time.Minute, f.pass(t, f.svc))
+	got := f.sizes(t)["dataset-a"]
+	require.Equal(t, int64(30), got.Bytes)
+	require.Equal(t, t0.Add(6*time.Minute), got.MeasuredAt, "the new holder's figure stays")
+	f.now = t0.Add(10 * time.Minute)
+	require.Equal(t, 56*time.Minute, f.pass(t, f.svc), "and so does its claim")
+}
+
+func TestRecreatedRepositoryShowsNoOldFigure(t *testing.T) {
+	f := setup(t, 1000)
+	f.pass(t, f.svc)
+	again := *f.cat.repos[0]
+	again.CreationDate = t0.Add(time.Minute)
+	f.cat.repos[0] = &again
+	require.NotContains(t, f.sizes(t), "dataset-a", "before the next measurement too")
+	f.cat.repos = f.cat.repos[:1]
+	require.Empty(t, f.sizes(t), "nor a deleted one")
 }

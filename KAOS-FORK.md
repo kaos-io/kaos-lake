@@ -605,7 +605,7 @@ To release, open a pull request that bumps `kaos/VERSION`.
   0: off; otherwise at least 1m) is the time between measurements, the first one 30 s after a start
   unless one ran within the interval; `kaos.storage.max_objects` (default 2000000) caps the objects
   listed per repository, and a repository over it is reported `complete: false`. One replica measures:
-  it takes a claim in the key-value store that the others respect. A repository that cannot be listed
+  it takes a claim in the key-value store that the others respect (unless set to a shorter interval), renews it while it measures, and writes only while it holds it. An object under several namespaces is counted once, for the deepest repository; a namespace with `?` or `#` is not measured. When every repository fails, the next try is after 5 minutes. A repository that cannot be listed
   keeps its previous figure and time and carries `error`; one never measured is left out.
   `GET /kaos/v1/storage`, to a signed-in caller, answers
   `{"server_time", "interval_seconds", "repos": [{"repo", "bytes", "objects", "meta_bytes",

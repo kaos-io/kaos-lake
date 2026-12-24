@@ -5,7 +5,8 @@
 // data not yet committed and files no version uses any more that the bucket still keeps. lakeFS's
 // metadata objects (_lakefs/) are summed apart. Data imported from outside the namespace is not
 // there and is not counted, nor are what the bucket keeps of deleted or overwritten objects
-// (object versioning, soft delete), which a listing does not show.
+// (object versioning, soft delete), which a listing does not show. An object under the namespaces of
+// several repositories is counted once, for the deepest one.
 package storagesize
 
 import (
@@ -15,6 +16,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -41,14 +43,24 @@ const (
 	// startDelay is how long after a start the first measurement runs.
 	startDelay = 30 * time.Second
 	// lease is how long a running measurement holds the claim without renewing it, so a replica
-	// that dies in the middle does not block the others for a whole interval.
-	lease = 5 * time.Minute
+	// that dies in the middle does not block the others for a whole interval. Never longer than the
+	// interval, and renewed renewals times within it.
+	lease    = 5 * time.Minute
+	renewals = 5
+	// retryAfter is the wait after a measurement in which every repository failed.
+	retryAfter = 5 * time.Minute
 	// minListTimeout bounds the listing of one repository when the interval is shorter.
 	minListTimeout = 10 * time.Minute
 	maxErrorBytes  = 512
 )
 
-var errCap = errors.New("object cap reached")
+var (
+	errCap = errors.New("object cap reached")
+	// errNamespace: a storage namespace that cannot be listed.
+	errNamespace = errors.New("storage namespace")
+	// errLost: another replica took the claim; what this one measured is not stored.
+	errLost = errors.New("another replica took over the measurement")
+)
 
 // Repo is what the bucket holds for one repository.
 type Repo struct {
@@ -72,10 +84,12 @@ type entry struct {
 	Created   time.Time `json:"created"`
 }
 
-// claim says which replica measures, and until when the others leave it to it.
+// claim says which replica measures, and until when the others leave it to it. A replica set to a
+// shorter interval than the holder's does not wait.
 type claim struct {
-	Holder string    `json:"holder"`
-	Until  time.Time `json:"until"`
+	Holder   string        `json:"holder"`
+	Until    time.Time     `json:"until"`
+	Interval time.Duration `json:"interval"`
 }
 
 // Catalog lists the repositories.
@@ -105,6 +119,8 @@ type Service struct {
 	opts    Options
 	log     logging.Logger
 	id      string
+	// claimMu keeps this replica's own claim writes apart.
+	claimMu sync.Mutex
 }
 
 // New returns a Service.
@@ -149,47 +165,121 @@ func (s *Service) Pass(ctx context.Context) (time.Duration, error) {
 	if !until.IsZero() {
 		return max(min(until.Sub(start), s.opts.Interval), time.Second), nil
 	}
-	err = s.measureAll(ctx, start)
-	if err == nil {
-		// Held for the rest of the interval: the others have nothing to do before.
-		err = s.hold(ctx, start.Add(s.opts.Interval))
+
+	passCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.heartbeat(passCtx, cancel)
+	}()
+	allFailed, err := s.measureAll(passCtx)
+	lost := passCtx.Err() != nil && ctx.Err() == nil
+	cancel()
+	<-done
+
+	next := s.opts.Interval
+	if allFailed {
+		next = min(next, retryAfter)
 	}
-	return max(s.opts.Interval-s.now().Sub(start), time.Second), err
+	if err == nil && !lost {
+		// Held until the next measurement is due: the others have nothing to do before.
+		err = s.hold(ctx, start.Add(next))
+	}
+	if lost || errors.Is(err, errLost) {
+		s.log.Warn(errLost.Error())
+		return s.leaseTime(), nil // then as the claim says
+	}
+	return max(next-s.now().Sub(start), time.Second), err
+}
+
+func (s *Service) leaseTime() time.Duration {
+	return min(lease, s.opts.Interval)
+}
+
+// heartbeat renews the claim while a measurement runs, however slow a listing is, and ends the
+// measurement when another replica has taken it.
+func (s *Service) heartbeat(ctx context.Context, lost context.CancelFunc) {
+	ticker := time.NewTicker(s.leaseTime() / renewals)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		err := s.renew(ctx)
+		if errors.Is(err, errLost) {
+			lost()
+			return
+		}
+		if err != nil && ctx.Err() == nil {
+			s.log.WithError(err).Warn("Claim not renewed")
+		}
+	}
+}
+
+func (s *Service) readClaim(ctx context.Context) (claim, kv.Predicate, error) {
+	var cur claim
+	res, err := s.kv.Get(ctx, []byte(partition), []byte(claimKey))
+	if errors.Is(err, kv.ErrNotFound) {
+		return cur, nil, nil
+	}
+	if err != nil {
+		return cur, nil, err
+	}
+	if json.Unmarshal(res.Value, &cur) != nil { // an unreadable claim is taken over
+		cur = claim{}
+	}
+	return cur, res.Predicate, nil
+}
+
+// writeClaim sets this replica's claim if the stored one is still the one predicate was read with.
+func (s *Service) writeClaim(ctx context.Context, until time.Time, predicate kv.Predicate) error {
+	data, err := json.Marshal(claim{Holder: s.id, Until: until, Interval: s.opts.Interval})
+	if err != nil {
+		return err
+	}
+	return s.kv.SetIf(ctx, []byte(partition), []byte(claimKey), data, predicate)
 }
 
 // claim takes the measurement for this replica. A non-zero time: another one has it until then.
 func (s *Service) claim(ctx context.Context, now time.Time) (time.Time, error) {
-	var predicate kv.Predicate
-	res, err := s.kv.Get(ctx, []byte(partition), []byte(claimKey))
-	switch {
-	case errors.Is(err, kv.ErrNotFound):
-	case err != nil:
-		return time.Time{}, err
-	default:
-		predicate = res.Predicate
-		var cur claim
-		// An unreadable claim is taken over.
-		if json.Unmarshal(res.Value, &cur) == nil && cur.Holder != s.id && now.Before(cur.Until) {
-			return cur.Until, nil
-		}
-	}
-	data, err := json.Marshal(claim{Holder: s.id, Until: now.Add(min(lease, s.opts.Interval))})
+	s.claimMu.Lock()
+	defer s.claimMu.Unlock()
+	cur, predicate, err := s.readClaim(ctx)
 	if err != nil {
 		return time.Time{}, err
 	}
-	err = s.kv.SetIf(ctx, []byte(partition), []byte(claimKey), data, predicate)
+	if cur.Holder != s.id && now.Before(cur.Until) && s.opts.Interval >= cur.Interval {
+		return cur.Until, nil
+	}
+	err = s.writeClaim(ctx, now.Add(s.leaseTime()), predicate)
 	if errors.Is(err, kv.ErrPredicateFailed) { // another replica was faster
-		return now.Add(min(lease, s.opts.Interval)), nil
+		return now.Add(s.leaseTime()), nil
 	}
 	return time.Time{}, err
 }
 
+// hold moves the end of this replica's claim. errLost: the claim is no longer this replica's.
 func (s *Service) hold(ctx context.Context, until time.Time) error {
-	data, err := json.Marshal(claim{Holder: s.id, Until: until})
+	s.claimMu.Lock()
+	defer s.claimMu.Unlock()
+	cur, predicate, err := s.readClaim(ctx)
 	if err != nil {
 		return err
 	}
-	return s.kv.Set(ctx, []byte(partition), []byte(claimKey), data)
+	if cur.Holder != s.id {
+		return errLost
+	}
+	err = s.writeClaim(ctx, until, predicate)
+	if errors.Is(err, kv.ErrPredicateFailed) {
+		return errLost
+	}
+	return err
+}
+
+func (s *Service) renew(ctx context.Context) error {
+	return s.hold(ctx, s.now().Add(s.leaseTime()))
 }
 
 func (s *Service) repositories(ctx context.Context) ([]*catalog.Repository, error) {
@@ -208,42 +298,74 @@ func (s *Service) repositories(ctx context.Context) ([]*catalog.Repository, erro
 	}
 }
 
-func (s *Service) load(ctx context.Context) ([]entry, error) {
+func (s *Service) load(ctx context.Context) ([]entry, kv.Predicate, error) {
 	res, err := s.kv.Get(ctx, []byte(partition), []byte(sizesKey))
 	if errors.Is(err, kv.ErrNotFound) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("read stored sizes: %w", err)
+		return nil, nil, fmt.Errorf("read stored sizes: %w", err)
 	}
 	var entries []entry
 	if err := json.Unmarshal(res.Value, &entries); err != nil {
-		return nil, fmt.Errorf("stored sizes: %w", err)
+		return nil, res.Predicate, fmt.Errorf("stored sizes: %w", err)
 	}
-	return entries, nil
+	return entries, res.Predicate, nil
+}
+
+// current returns, by name, the stored entries that are of a repository in repos: one deleted, or
+// deleted and created again, has none.
+func current(stored []entry, repos []*catalog.Repository) map[string]entry {
+	byName := map[string]entry{}
+	for _, e := range stored {
+		byName[e.Repo.Repo] = e
+	}
+	out := map[string]entry{}
+	for _, r := range repos {
+		if e, ok := byName[r.Name]; ok && e.Namespace == r.StorageNamespace && e.Created.Equal(r.CreationDate) {
+			out[r.Name] = e
+		}
+	}
+	return out
+}
+
+// save stores entries while this replica holds the claim. The stored value is read before the claim
+// is checked and written only if unchanged since, so a replica that stalled past its lease cannot
+// replace what the next holder stored.
+func (s *Service) save(ctx context.Context, entries []entry) error {
+	_, predicate, err := s.load(ctx)
+	if err != nil && predicate == nil { // an unreadable value is replaced
+		return err
+	}
+	if err := s.renew(ctx); err != nil {
+		return err
+	}
+	data, err := json.Marshal(entries)
+	if err != nil {
+		return err
+	}
+	err = s.kv.SetIf(ctx, []byte(partition), []byte(sizesKey), data, predicate)
+	if errors.Is(err, kv.ErrPredicateFailed) {
+		return errLost
+	}
+	if err != nil {
+		return fmt.Errorf("store sizes: %w", err)
+	}
+	return nil
 }
 
 // measureAll measures each repository and stores the result as it goes. A repository that fails
-// keeps its previous figure; one that is gone leaves.
-func (s *Service) measureAll(ctx context.Context, start time.Time) error {
+// keeps its previous figure; one that is gone leaves. It reports whether every one failed.
+func (s *Service) measureAll(ctx context.Context) (bool, error) {
 	repos, err := s.repositories(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
-	stored, err := s.load(ctx)
-	if err != nil {
-		return err
+	stored, predicate, err := s.load(ctx)
+	if err != nil && predicate == nil {
+		return false, err
 	}
-	previous := map[string]entry{}
-	for _, e := range stored {
-		previous[e.Repo.Repo] = e
-	}
-	known := map[string]entry{}
-	for _, r := range repos {
-		if e, ok := previous[r.Name]; ok && e.Namespace == r.StorageNamespace && e.Created.Equal(r.CreationDate) {
-			known[r.Name] = e
-		}
-	}
+	known := current(stored, repos)
 	save := func() error {
 		entries := []entry{}
 		for _, r := range repos { // sorted by name, as listed
@@ -251,32 +373,17 @@ func (s *Service) measureAll(ctx context.Context, start time.Time) error {
 				entries = append(entries, e)
 			}
 		}
-		data, err := json.Marshal(entries)
-		if err != nil {
-			return err
-		}
-		if err := s.kv.Set(ctx, []byte(partition), []byte(sizesKey), data); err != nil {
-			return fmt.Errorf("store sizes: %w", err)
-		}
-		return nil
+		return s.save(ctx, entries)
 	}
 
-	renewed := start
-	renew := func() {
-		if now := s.now(); now.Sub(renewed) >= lease/5 {
-			renewed = now
-			if err := s.hold(ctx, now.Add(min(lease, s.opts.Interval))); err != nil {
-				s.log.WithError(err).Warn("Claim not renewed")
-			}
-		}
-	}
-
+	failed := 0
 	for _, r := range repos {
-		measured, err := s.measure(ctx, r, renew)
+		measured, err := s.measure(ctx, r, nestedIn(r, repos))
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return false, ctx.Err()
 		}
 		if err != nil {
+			failed++
 			s.log.WithError(err).WithField("repository", r.Name).Error("Stored size not measured")
 			if e, ok := known[r.Name]; ok {
 				msg := truncate(err.Error(), maxErrorBytes)
@@ -287,18 +394,47 @@ func (s *Service) measureAll(ctx context.Context, start time.Time) error {
 			known[r.Name] = entry{Repo: measured, Namespace: r.StorageNamespace, Created: r.CreationDate}
 		}
 		if err := save(); err != nil {
-			return err
+			return false, err
 		}
-		renew()
 	}
-	return save() // also when there is no repository left
+	// also when there is no repository left
+	return len(repos) > 0 && failed == len(repos), save()
 }
 
-// measure lists r's storage namespace.
-func (s *Service) measure(ctx context.Context, r *catalog.Repository, renew func()) (Repo, error) {
+func directory(namespace string) string {
+	return strings.TrimSuffix(namespace, "/") + "/"
+}
+
+// nestedIn returns the paths, relative to r's namespace, whose objects belong to another repository:
+// one whose namespace lies inside r's. Of repositories sharing one namespace the first by name
+// counts it ("" leaves r nothing).
+func nestedIn(r *catalog.Repository, repos []*catalog.Repository) []string {
+	mine := directory(r.StorageNamespace)
+	var out []string
+	for _, o := range repos {
+		theirs := directory(o.StorageNamespace)
+		if o.Name == r.Name || o.StorageID != r.StorageID || !strings.HasPrefix(theirs, mine) ||
+			(theirs == mine && o.Name > r.Name) {
+			continue
+		}
+		rel := strings.TrimPrefix(theirs, mine)
+		if decoded, err := url.PathUnescape(rel); err == nil { // as the walker's URI is read
+			rel = decoded
+		}
+		out = append(out, rel)
+	}
+	return out
+}
+
+// measure lists r's storage namespace, leaving out what lies under the paths in others.
+func (s *Service) measure(ctx context.Context, r *catalog.Repository, others []string) (Repo, error) {
 	out := Repo{Repo: r.Name, Complete: true}
+	// In a URI these end the path: the listing would cover more than the namespace.
+	if strings.ContainsAny(r.StorageNamespace, "?#") {
+		return out, fmt.Errorf("%w: %s has a '?' or '#' and cannot be listed", errNamespace, r.StorageNamespace)
+	}
 	// The trailing slash keeps "…/dataset-a" from listing "…/dataset-a-2" as well.
-	uri, err := url.Parse(strings.TrimSuffix(r.StorageNamespace, "/") + "/")
+	uri, err := url.Parse(directory(r.StorageNamespace))
 	if err != nil {
 		return out, fmt.Errorf("storage namespace: %w", err)
 	}
@@ -315,13 +451,15 @@ func (s *Service) measure(ctx context.Context, r *catalog.Repository, renew func
 			return errCap
 		}
 		listed++
+		if slices.ContainsFunc(others, func(p string) bool { return strings.HasPrefix(e.RelativeKey, p) }) {
+			return ctx.Err()
+		}
 		if strings.HasPrefix(e.RelativeKey, metaPrefix) {
 			out.MetaBytes += e.Size
 		} else {
 			out.Bytes += e.Size
 			out.Objects++
 		}
-		renew()
 		return ctx.Err()
 	})
 	if err != nil && out.Complete {
@@ -331,16 +469,23 @@ func (s *Service) measure(ctx context.Context, r *catalog.Repository, renew func
 	return out, nil
 }
 
-// Sizes returns what was last measured, sorted by repository. A repository never measured is not
-// in it.
+// Sizes returns what was last measured of the repositories there are now, sorted by name. A
+// repository never measured is not in it.
 func (s *Service) Sizes(ctx context.Context) ([]Repo, error) {
-	entries, err := s.load(ctx)
+	entries, _, err := s.load(ctx)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]Repo, 0, len(entries))
-	for _, e := range entries {
-		out = append(out, e.Repo)
+	repos, err := s.repositories(ctx)
+	if err != nil {
+		return nil, err
+	}
+	known := current(entries, repos)
+	out := make([]Repo, 0, len(known))
+	for _, r := range repos {
+		if e, ok := known[r.Name]; ok {
+			out = append(out, e.Repo)
+		}
 	}
 	return out, nil
 }
