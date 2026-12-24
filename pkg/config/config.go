@@ -638,6 +638,16 @@ type BaseConfig struct {
 		Meluxina struct {
 			Namespaces []string `mapstructure:"namespaces"`
 		} `mapstructure:"meluxina"`
+		// Storage measures what the bucket holds under each repository's storage namespace, for
+		// GET /kaos/v1/storage (pkg/kaos/storagesize, PRD novelcore/kaos#2777 F-26). On by default.
+		Storage struct {
+			// Interval is the time between two measurements. Default 1h; 0: off; otherwise at
+			// least 1m.
+			Interval time.Duration `mapstructure:"interval"`
+			// MaxObjects is the most objects listed for one repository in one measurement; a
+			// repository with more is reported incomplete. Default 2000000.
+			MaxObjects int64 `mapstructure:"max_objects"`
+		} `mapstructure:"storage"`
 		// Sharing reads the datasets sibling projects share with this one (pkg/kaos/sharing,
 		// PRD novelcore/kaos#1283 F-12). Empty PeersPath: off. Needs TokenIdentity.
 		Sharing KAOSSharing `mapstructure:"sharing"`
@@ -830,6 +840,12 @@ func (c *BaseConfig) Validate() error {
 		return fmt.Errorf("%w: kaos.repositories.keep_days is %d, 0 (never) or more is required", ErrBadConfiguration, r.KeepDays)
 	} else if r.RetentionInterval < 5*time.Minute {
 		return fmt.Errorf("%w: kaos.repositories.retention_interval is %s, at least 5m is required", ErrBadConfiguration, r.RetentionInterval)
+	}
+	// Modified by KAOS: the measurement of stored sizes (pkg/kaos/storagesize).
+	if s := c.KAOS.Storage; s.Interval != 0 && s.Interval < time.Minute {
+		return fmt.Errorf("%w: kaos.storage.interval is %s, 0 (off) or at least 1m is required", ErrBadConfiguration, s.Interval)
+	} else if s.MaxObjects <= 0 {
+		return fmt.Errorf("%w: kaos.storage.max_objects is %d, more than 0 is required", ErrBadConfiguration, s.MaxObjects)
 	}
 	if err := validateCatalog(c.KAOS.Catalog.Workloads, c.KAOS.Catalog.Project, c.KAOS.TokenIdentity.Project); err != nil {
 		return err

@@ -591,3 +591,25 @@ To release, open a pull request that bumps `kaos/VERSION`.
     reconcile (that pass still runs at its interval; a removal is not woken).
   Code: `pkg/auth/declared` (`Run`, `WithWake`, `WithAfterRound`, `WithRetry`, `GrantedSince`),
   `pkg/kaos/repos` (`kick.go` `Changed`, `grants.go`, `repos.go` `KeyGrant`), `cmd/lakefs/cmd/run.go`.
+- **The console reads a few KAOS routes** (PRD novelcore/kaos#2777 F-25, release `1.86.0-kaos.44`).
+  The CORS rule of "CORS for the KAOS console" also covers exactly `GET /kaos/v1/meluxina`,
+  `GET /kaos/v1/ui` and `GET /kaos/v1/storage`, with their preflight: the same origins, `GET, OPTIONS`
+  only, no credentials. Nothing else under `/kaos/v1/` gets CORS headers, the stager's snapshot post
+  included. Code: `pkg/kaos/cors`, `pkg/api/serve.go`.
+- **What the bucket holds per repository** (PRD novelcore/kaos#2777 F-26, D-14). The server lists each
+  repository's own storage namespace (the block adapter's walker) and keeps, in the key-value store,
+  the bytes and count of the data objects, the bytes of lakeFS's own objects under `_lakefs/` apart,
+  and when it measured: every version's data once, data not yet committed and files no version uses
+  any more that the bucket still keeps. Data imported from outside the namespace is not counted, nor
+  what object versioning or soft delete keep of deleted objects. `kaos.storage.interval` (default 1h;
+  0: off; otherwise at least 1m) is the time between measurements, the first one 30 s after a start
+  unless one ran within the interval; `kaos.storage.max_objects` (default 2000000) caps the objects
+  listed per repository, and a repository over it is reported `complete: false`. One replica measures:
+  it takes a claim in the key-value store that the others respect. A repository that cannot be listed
+  keeps its previous figure and time and carries `error`; one never measured is left out.
+  `GET /kaos/v1/storage`, to a signed-in caller, answers
+  `{"server_time", "interval_seconds", "repos": [{"repo", "bytes", "objects", "meta_bytes",
+  "measured_at", "complete", "error"}]}` with the repositories the caller may read
+  (`fs:ReadRepository`), and `GET /kaos/v1/ui` answers `storage: true` when the route exists. With
+  the `local` blockstore a relative namespace cannot be walked, so nothing is measured there.
+  Code: `pkg/kaos/storagesize`, `cmd/lakefs/cmd/run.go`.
