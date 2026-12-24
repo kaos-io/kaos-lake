@@ -166,7 +166,8 @@ To release, open a pull request that bumps `kaos/VERSION`.
   computation per repository and commit in a process, 2 at once (the others wait), 10 min each from
   the moment it has its turn, 10 000 objects per listing call. A failure (listing error, time limit,
   record not written) answers `unknown` and is remembered in memory for 30 min, then the next
-  request starts it again; a record that cannot be read answers `unknown` and starts nothing; a
+  request starts it again; each further failure of the same commit in a row doubles that wait, up
+  to 24 h, and the time limit is also checked between two listing calls; a record that cannot be read answers `unknown` and starts nothing; a
   commit that cannot be read is `unknown` and never listed. A version whose size is recorded never
   touches the record. A computation the process did not finish left nothing and starts again on the
   next request; two replicas may each compute the same commit once, and write the same record.

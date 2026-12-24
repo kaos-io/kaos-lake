@@ -31,8 +31,10 @@ const (
 	// SizeTimeout bounds the listing of one version, from the moment it has its turn.
 	SizeTimeout = 10 * time.Minute
 	// SizeFailureMemory is how long a failed computation answers SizeUnknown before a request
-	// starts it again.
+	// starts it again. Each further failure of the same version in a row doubles the wait, up to
+	// SizeFailureMax, so a version that can never be sized does not take a slot every half hour.
 	SizeFailureMemory = 30 * time.Minute
+	SizeFailureMax    = 24 * time.Hour
 
 	// sizesPartition and sizeKeyPrefix place the side records in lakeFS's key-value store: one per
 	// repository and commit, at kaos/datasize/<repository>/<commit>.
@@ -53,7 +55,7 @@ type Entries interface {
 // listing of the commit that sums the objects' sizes and counts them. The result is kept in the
 // key-value store by repository and commit; a commit never changes, so it is never computed again
 // and never goes stale, and it outlives the process. A failure is remembered in memory for
-// SizeFailureMemory. A computation the process did not finish left nothing and starts again on
+// SizeFailureMemory, twice as long after each further failure in a row, up to SizeFailureMax. A computation the process did not finish left nothing and starts again on
 // the next request.
 type Sizes struct {
 	store   kv.Store
@@ -64,14 +66,30 @@ type Sizes struct {
 	wg      sync.WaitGroup
 
 	mu      sync.Mutex
-	running map[string]struct{}  // by key: computing, or waiting for a slot
-	failed  map[string]time.Time // by key: when the last computation failed
+	running map[string]struct{}    // by key: computing, or waiting for a slot
+	failed  map[string]sizeFailure // by key: the failures since the last success
+}
+
+// sizeFailure is what is remembered of a version whose computation failed.
+type sizeFailure struct {
+	at    time.Time // the last failure
+	count int       // failures in a row
+}
+
+// failureWait is how long the nth failure in a row is remembered: SizeFailureMemory, doubled for
+// each failure after the first, at most SizeFailureMax.
+func failureWait(n int) time.Duration {
+	wait := SizeFailureMemory
+	for i := 1; i < n && wait < SizeFailureMax; i++ {
+		wait *= 2
+	}
+	return min(wait, SizeFailureMax)
 }
 
 // NewSizes returns a Sizes that keeps its results in store and lists with entries.
 func NewSizes(store kv.Store, entries Entries) *Sizes {
 	return &Sizes{store: store, entries: entries, timeout: SizeTimeout, now: time.Now,
-		slots: make(chan struct{}, SizeParallel), running: map[string]struct{}{}, failed: map[string]time.Time{}}
+		slots: make(chan struct{}, SizeParallel), running: map[string]struct{}{}, failed: map[string]sizeFailure{}}
 }
 
 // sizeRecord is the stored result of one computation.
@@ -113,16 +131,14 @@ func (s *Sizes) Get(ctx context.Context, repo, commit string) (bytes, files *int
 }
 
 // pending returns SizeCalculating when key is being computed, SizeUnknown when its failure is
-// still remembered, else nothing. The caller holds mu.
+// still remembered, else nothing. A failure whose wait is over stays counted until a success. The
+// caller holds mu.
 func (s *Sizes) pending(key string) string {
 	if _, ok := s.running[key]; ok {
 		return SizeCalculating
 	}
-	if at, ok := s.failed[key]; ok {
-		if s.now().Sub(at) < SizeFailureMemory {
-			return SizeUnknown
-		}
-		delete(s.failed, key)
+	if f, ok := s.failed[key]; ok && s.now().Sub(f.at) < failureWait(f.count) {
+		return SizeUnknown
 	}
 	return ""
 }
@@ -141,7 +157,9 @@ func (s *Sizes) compute(repo, commit, key string) {
 	s.mu.Lock()
 	delete(s.running, key)
 	if err != nil {
-		s.failed[key] = s.now()
+		s.failed[key] = sizeFailure{at: s.now(), count: s.failed[key].count + 1}
+	} else {
+		delete(s.failed, key)
 	}
 	s.mu.Unlock()
 	if err != nil {
@@ -158,6 +176,10 @@ func (s *Sizes) sum(ctx context.Context, repo, commit, key string) error {
 	rec := sizeRecord{}
 	after := ""
 	for {
+		// The time limit ends the listing here even when the catalog would go on.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		page, more, err := s.entries.ListEntries(ctx, repo, commit, "", after, "", sizePage)
 		if err != nil {
 			return err
@@ -239,10 +261,14 @@ var (
 )
 
 // ConfigureSizes makes the Sizes over store and entries the one the API serves (called once, by
-// lakefs run).
+// lakefs run). A nil store configures none.
 func ConfigureSizes(store kv.Store, entries Entries) {
 	activeMu.Lock()
 	defer activeMu.Unlock()
+	if store == nil {
+		activeSizes = nil
+		return
+	}
 	activeSizes = NewSizes(store, entries)
 }
 

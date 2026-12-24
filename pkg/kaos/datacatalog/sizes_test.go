@@ -32,6 +32,7 @@ type walked struct {
 	fail     atomic.Bool
 	hang     atomic.Bool   // a page waits for its context to end
 	gate     chan struct{} // when set, a first page waits for it
+	delay    time.Duration // every page takes this long, whatever its context
 }
 
 func (w *walked) ListEntries(ctx context.Context, _, ref, prefix, after, delimiter string, _ int) ([]*catalog.DBEntry, bool, error) {
@@ -56,6 +57,9 @@ func (w *walked) ListEntries(ctx context.Context, _, ref, prefix, after, delimit
 				return nil, false, ctx.Err()
 			}
 		}
+	}
+	if w.delay > 0 {
+		time.Sleep(w.delay)
 	}
 	if w.hang.Load() {
 		<-ctx.Done()
@@ -252,6 +256,62 @@ func TestSizes_Timeout(t *testing.T) {
 	requireNoSize(t, v1(t, w, s), datacatalog.SizeUnknown)
 	require.EqualValues(t, 1, w.walks.Load())
 	require.Zero(t, store.sets.Load(), "nothing is stored for a failure")
+}
+
+// The time limit stops a listing between two pages, also when the catalog itself does not: no
+// further page is asked for and nothing is stored.
+func TestSizes_TimeLimitStopsTheListing(t *testing.T) {
+	w := unsized()
+	w.delay = 100 * time.Millisecond
+	store := &counted{Store: kvtest.GetStore(t.Context(), t)}
+	s := datacatalog.NewSizes(store, w)
+	s.SetTimeout(10 * time.Millisecond)
+
+	requireNoSize(t, v1(t, w, s), datacatalog.SizeCalculating)
+	s.Wait()
+	requireNoSize(t, v1(t, w, s), datacatalog.SizeUnknown)
+	require.EqualValues(t, 1, w.pages.Load(), "the second of three pages is not asked for")
+	require.Zero(t, store.sets.Load(), "nothing is stored")
+}
+
+// A version that keeps failing waits twice as long after each failure, up to a day, so it does
+// not hold a slot every half hour for ever.
+func TestSizes_RepeatedFailureWaitsLonger(t *testing.T) {
+	require.Equal(t, datacatalog.SizeFailureMemory, datacatalog.SizeFailureWait(1))
+	require.Equal(t, 2*datacatalog.SizeFailureMemory, datacatalog.SizeFailureWait(2))
+	require.Equal(t, 4*datacatalog.SizeFailureMemory, datacatalog.SizeFailureWait(3))
+	require.Equal(t, 16*time.Hour, datacatalog.SizeFailureWait(6))
+	require.Equal(t, datacatalog.SizeFailureMax, datacatalog.SizeFailureWait(7))
+	require.Equal(t, datacatalog.SizeFailureMax, datacatalog.SizeFailureWait(500))
+	require.Equal(t, 24*time.Hour, datacatalog.SizeFailureMax)
+
+	w := unsized()
+	w.fail.Store(true)
+	s := datacatalog.NewSizes(kvtest.GetStore(t.Context(), t), w)
+	now := time.Unix(1_800_000_000, 0)
+	var mu sync.Mutex
+	s.SetClock(func() time.Time { mu.Lock(); defer mu.Unlock(); return now })
+	advance := func(d time.Duration) { mu.Lock(); now = now.Add(d); mu.Unlock() }
+	// ask answers one request and lets what it started finish.
+	ask := func() string { st := v1(t, w, s).SizeState; s.Wait(); return st }
+
+	require.Equal(t, datacatalog.SizeCalculating, ask()) // failure 1
+	for n := 1; n <= 8; n++ {
+		wait := datacatalog.SizeFailureWait(n)
+		advance(wait - time.Second)
+		require.Equal(t, datacatalog.SizeUnknown, ask(), "failure %d is remembered for %s", n, wait)
+		require.EqualValues(t, n, w.walks.Load(), "no listing while failure %d is remembered", n)
+		advance(2 * time.Second)
+		require.Equal(t, datacatalog.SizeCalculating, ask(), "started again after failure %d", n)
+		require.EqualValues(t, n+1, w.walks.Load())
+	}
+
+	// A success ends it: the size is kept and the failures are forgotten.
+	w.fail.Store(false)
+	advance(datacatalog.SizeFailureMax + time.Second)
+	require.Equal(t, datacatalog.SizeCalculating, ask())
+	requireKnown(t, v1(t, w, s), 5_000_000_100, 5)
+	require.Zero(t, s.Failures("dataset-cars", "c1"))
 }
 
 // A result that cannot be stored is a failure too: it would be computed again on every request.
