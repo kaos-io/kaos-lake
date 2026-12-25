@@ -10,7 +10,9 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"time"
 
+	"github.com/treeverse/lakefs/pkg/graveler"
 	"github.com/treeverse/lakefs/pkg/kaos/repos"
 	"github.com/treeverse/lakefs/pkg/kv"
 	"github.com/treeverse/lakefs/pkg/logging"
@@ -30,6 +32,9 @@ import (
 const (
 	// SizeNotFound: the repository is not a dataset of this lake, or it has no such commit.
 	SizeNotFound = "not_found"
+	// SizeError: the lake could not read the repository or the commit this time. It says nothing
+	// about the commit: ask again, and keep no answer from it.
+	SizeError = "error"
 
 	// MaxCommitSizes is how many commits one request may ask for.
 	MaxCommitSizes = 64
@@ -37,6 +42,8 @@ const (
 	maxCommitSizesBody = 32 << 10
 	// commitSizesParallel bounds the commits being read at once.
 	commitSizesParallel = 8
+	// commitSizesTimeout bounds one request: what is not read by then answers SizeError.
+	commitSizesTimeout = 5 * time.Second
 )
 
 // commitID is a full commit id. A branch, a tag or an expression is not asked for by this route.
@@ -49,7 +56,8 @@ type CommitRef struct {
 }
 
 // CommitSize is the answer for one CommitRef: State is SizeKnown (with Bytes and Files),
-// SizeUnknown (the commit is there, no size is recorded or kept for it) or SizeNotFound.
+// SizeUnknown (the commit is there, no size is recorded or kept for it), SizeNotFound or
+// SizeError.
 type CommitSize struct {
 	CommitRef
 	State string `json:"state"`
@@ -59,61 +67,136 @@ type CommitSize struct {
 
 // Kept returns the size an earlier computation kept for commit, or nils. It never starts one.
 func (s *Sizes) Kept(ctx context.Context, repo, commit string) (bytes, files *int64) {
-	if s == nil {
-		return nil, nil
-	}
-	rec, err := s.load(ctx, repo+"/"+commit)
+	bytes, files, err := s.kept(ctx, repo, commit)
 	if err != nil {
-		if !errors.Is(err, kv.ErrNotFound) {
-			logging.FromContext(ctx).WithError(err).WithField("repository", repo).WithField("commit", commit).
-				Warn("Dataset size record not read")
-		}
-		return nil, nil
+		logging.FromContext(ctx).WithError(err).WithField("repository", repo).WithField("commit", commit).
+			Warn("Dataset size record not read")
 	}
-	return &rec.Bytes, &rec.Files
+	return bytes, files
 }
 
-// CommitSizes answers refs in order. A reference that is not a `dataset-*` name with a full
-// commit id, a repository that is not labelled a dataset and a commit that cannot be read are
-// SizeNotFound. It reads each repository's labels once and each commit once (twice for a merge),
-// and no object.
+// kept is Kept, with the store's error: nils and no error mean that nothing is kept.
+func (s *Sizes) kept(ctx context.Context, repo, commit string) (bytes, files *int64, err error) {
+	if s == nil {
+		return nil, nil, nil
+	}
+	rec, err := s.load(ctx, repo+"/"+commit)
+	if errors.Is(err, kv.ErrNotFound) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return &rec.Bytes, &rec.Files, nil
+}
+
+// CommitSizes answers refs in order, within commitSizesTimeout. A reference that is not a
+// `dataset-*` name with a full commit id, a repository that is not labelled a dataset and a
+// commit the repository does not have are SizeNotFound; a read the store failed (or that ran out
+// of time) is SizeError, never SizeNotFound, so that nobody keeps a wrong "no such commit". It
+// reads each repository's labels once and each asked commit once (twice for a merge), however
+// often a pair is repeated, commitSizesParallel at a time, and no object.
 func CommitSizes(ctx context.Context, c Catalog, refs []CommitRef) []CommitSize {
+	ctx, cancel := context.WithTimeout(ctx, commitSizesTimeout)
+	defer cancel()
 	out := make([]CommitSize, len(refs))
-	datasets := map[string]bool{}
+	repoState := map[string]*string{}
+	pairs := map[CommitRef]*CommitSize{}
 	for i, ref := range refs {
 		out[i] = CommitSize{CommitRef: ref, State: SizeNotFound}
 		if !repos.ValidName(ref.Repository, repos.DatasetPrefix) || !commitID.MatchString(ref.Commit) {
 			continue
 		}
-		if _, seen := datasets[ref.Repository]; !seen {
-			md, err := c.GetRepositoryMetadata(ctx, ref.Repository)
-			datasets[ref.Repository] = err == nil && md[repos.KeyKind] == repos.KindDataset
+		if repoState[ref.Repository] == nil {
+			repoState[ref.Repository] = new(string)
+		}
+		if pairs[ref] == nil {
+			pairs[ref] = &CommitSize{CommitRef: ref}
 		}
 	}
-	kept := sizesOf(c)
-	g, gctx := errgroup.WithContext(ctx)
+	var g errgroup.Group
 	g.SetLimit(commitSizesParallel)
-	for i, ref := range refs {
-		if !datasets[ref.Repository] || !commitID.MatchString(ref.Commit) {
-			continue
-		}
+	for repo, state := range repoState {
 		g.Go(func() error {
-			bytes, files, read := size(gctx, c, ref.Repository, ref.Commit)
-			if !read {
-				return nil
-			}
-			if bytes == nil {
-				bytes, files = kept.Kept(gctx, ref.Repository, ref.Commit)
-			}
-			out[i].State = SizeUnknown
-			if bytes != nil && files != nil {
-				out[i].State, out[i].Bytes, out[i].Files = SizeKnown, bytes, files
-			}
+			*state = datasetState(ctx, c, repo)
 			return nil
 		})
 	}
 	_ = g.Wait()
+	kept := sizesOf(c)
+	for ref, answer := range pairs {
+		if answer.State = *repoState[ref.Repository]; answer.State != "" {
+			continue
+		}
+		g.Go(func() error {
+			answer.State, answer.Bytes, answer.Files = commitSize(ctx, c, kept, ref)
+			return nil
+		})
+	}
+	_ = g.Wait()
+	for i, ref := range refs {
+		if answer := pairs[ref]; answer != nil {
+			out[i] = *answer
+		}
+	}
 	return out
+}
+
+// datasetState is "" for a repository labelled a dataset, else the state of every commit asked
+// of it.
+func datasetState(ctx context.Context, c Catalog, repo string) string {
+	md, err := c.GetRepositoryMetadata(ctx, repo)
+	switch {
+	case errors.Is(err, graveler.ErrNotFound):
+		return SizeNotFound
+	case err != nil:
+		logging.FromContext(ctx).WithError(err).WithField("repository", repo).Warn("Dataset labels not read for a size by commit")
+		return SizeError
+	case md[repos.KeyKind] != repos.KindDataset:
+		return SizeNotFound
+	}
+	return ""
+}
+
+// commitSize answers one commit of a dataset. The catalog resolves what it is given as a
+// reference: a full commit id the repository does not have falls through to a branch or a tag of
+// that name. So the answer counts only when the commit read is the one asked for.
+func commitSize(ctx context.Context, c Catalog, kept *Sizes, ref CommitRef) (state string, bytes, files *int64) {
+	failed := func(err error) (string, *int64, *int64) {
+		if errors.Is(err, graveler.ErrNotFound) {
+			return SizeNotFound, nil, nil
+		}
+		logging.FromContext(ctx).WithError(err).WithField("repository", ref.Repository).WithField("commit", ref.Commit).
+			Warn("Dataset size by commit not read")
+		return SizeError, nil, nil
+	}
+	log, err := c.GetCommit(ctx, ref.Repository, ref.Commit)
+	if err != nil {
+		return failed(err)
+	}
+	if log.Reference != ref.Commit {
+		return SizeNotFound, nil, nil
+	}
+	bytes, files = totals(log.Metadata)
+	if bytes == nil && len(log.Parents) == 2 {
+		// A merge whose tree is exactly its source's has its source's size, as in size.
+		src, err := c.GetCommit(ctx, ref.Repository, log.Parents[1])
+		switch {
+		case err != nil && !errors.Is(err, graveler.ErrNotFound):
+			return failed(err)
+		case err == nil && src.Reference == log.Parents[1] && src.MetaRangeID == log.MetaRangeID:
+			bytes, files = totals(src.Metadata)
+		}
+	}
+	if bytes == nil {
+		if bytes, files, err = kept.kept(ctx, ref.Repository, ref.Commit); err != nil {
+			return failed(err)
+		}
+	}
+	if bytes == nil || files == nil {
+		return SizeUnknown, nil, nil
+	}
+	return SizeKnown, bytes, files
 }
 
 // ServeSizes answers POST /kaos/v1/catalog/sizes: {"commits":[{"repository","commit"}]}, at most
