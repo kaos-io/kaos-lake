@@ -3,6 +3,7 @@
 package api_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -125,4 +126,21 @@ func TestKaosCatalogRoute_SizeState(t *testing.T) {
 	require.Equal(t, []int64{1024, 2}, []int64{*d.Versions[0].Bytes, *d.Versions[0].Files})
 	require.Equal(t, datacatalog.SizeKnown, d.LatestSizeState)
 	require.Equal(t, []int64{1024, 2}, []int64{*d.LatestBytes, *d.LatestFiles})
+
+	// PRD novelcore/kaos#3183 AC-49, through the same wiring: the size of a commit, asked by its id.
+	post := func(auth string) *httptest.ResponseRecorder {
+		body, err := json.Marshal(map[string]any{"commits": []datacatalog.CommitRef{{Repository: repo, Commit: commit.Reference}}})
+		require.NoError(t, err)
+		r := httptest.NewRequest(http.MethodPost, "/kaos/v1/catalog/sizes", bytes.NewReader(body))
+		if auth != "" {
+			r.Header.Set("Authorization", auth)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, r)
+		return rec
+	}
+	require.Equal(t, http.StatusUnauthorized, post("").Code)
+	rec := post("Bearer " + token)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.JSONEq(t, `{"sizes":[{"repository":"dataset-sized","commit":"`+commit.Reference+`","state":"known","bytes":1024,"files":2}]}`, rec.Body.String())
 }

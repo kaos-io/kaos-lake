@@ -150,6 +150,9 @@ func Serve(
 				h.Shared = sh.Aggregator.Shared
 			}
 			r.Method(http.MethodGet, "/kaos/v1/catalog", h)
+			// Modified by KAOS: the same callers ask the size of given commits, for the run form's
+			// disk estimate; nothing is listed or computed for it (PRD novelcore/kaos#3183 AC-49).
+			r.Post("/kaos/v1/catalog/sizes", h.ServeSizes)
 		}
 		// What is staged on MeluXina: the stager's pods post a snapshot, signed-in people read it
 		// (pkg/kaos/meluxina, PRD novelcore/kaos#1283 F-10).

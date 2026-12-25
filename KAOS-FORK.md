@@ -154,6 +154,19 @@ To release, open a pull request that bumps `kaos/VERSION`.
   before the cache), so one key serves all. A released version, a new commit on a dataset's main
   and a changed label show within 5 s (no in-process signal covers commits, and other replicas get none);
   the peers' datasets are not in this cache, they have the aggregator's own.
+  `POST /kaos/v1/catalog/sizes` answers the size of given commits, to the same callers (PRD
+  novelcore/kaos#3183 AC-49; `datacatalog.CommitSizes`): the body is
+  `{"commits":[{"repository":"dataset-...","commit":"<64 hex>"}]}`, at most 64 of them in 32 KiB,
+  and the answer `{"sizes":[{repository, commit, state, bytes, files}]}` in the same order. `state`
+  is `known` (what the commit records, a merge's source as above, or a size an earlier listing
+  kept), `unknown` (the commit is there, with no size), `not_found` (not a labelled dataset of
+  this lake, no such commit, or not a full commit id: a branch or tag name is never answered, not
+  even one named like a commit id, because an answer counts only when the commit read is the one
+  asked for) or `error` (the lake could not read the repository or the commit this time, or the
+  request's 5 s ran out: ask again and keep nothing from it). It reads each repository's labels
+  once and each asked commit once, repeated pairs included, up to 8 at a time, lists no object and
+  starts no computation. The pool's read API asks it for the commits a pipeline's last run read and wrote: a
+  run's sealed commit has only a `k-*` tag, which the catalog leaves out.
   A size no commit records is computed once, in the background, and kept (PRD novelcore/kaos#3183
   F-16, D-11, AC-39 and AC-41; `datacatalog.Sizes`). Every version carries `sizeState`, and each
   dataset `latestSizeState` for main's head: `known` (the size is there, recorded or computed),
